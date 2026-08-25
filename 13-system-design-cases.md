@@ -18,6 +18,8 @@ And something that's hard to believe at first: in several of these cases the bes
 
 > *We have two million support documents, manuals, and release notes. We want an assistant that answers customer questions citing the source. Design it.*
 
+> **In plain terms:** think of a librarian who not only finds the paragraph that answers you, but points to the exact page it came from — and tells you honestly when the answer isn't in the library at all.
+
 **What to clarify before drawing anything**
 - Queries per day and peak concurrency. 500 and 500,000 are different systems.
 - Latency budget. Support tolerates 3–5 seconds; a widget embedded in checkout does not.
@@ -27,6 +29,19 @@ And something that's hard to believe at first: in several of these cases the bes
 - Does the customer see the source document or only the answer? That changes the citation requirement.
 
 **Architecture**
+
+```mermaid
+flowchart LR
+    A["Ingestion & parsing<br/>(preserve tables, metadata)"] --> B["Hybrid index<br/>(parent-child chunks,<br/>partitioned by product)"]
+    Q["User question"] --> R["Anaphora resolution<br/>vs conversation history"]
+    R --> C["Hybrid retrieval + RRF"]
+    B --> C
+    C --> D["Cross-encoder reranking"]
+    D --> E{"Confidence<br/>above threshold?"}
+    E -- "yes" --> F["Generation with<br/>span-level citations"]
+    F --> G["Answer + verified citations"]
+    E -- "no" --> H["Abstain & offer<br/>human escalation"]
+```
 
 Ingestion: parsing that preserves structure. Most of the value in support sits in compatibility tables, step lists, and error codes, and a parser that flattens everything to plain text destroys exactly that. Mandatory per-document metadata: product, version, date, audience (internal/public), and status (current/deprecated).
 
@@ -77,6 +92,8 @@ Multi-hop and query decomposition: they add latency and complexity for a small p
 
 > *We want an agent that receives requests in natural language and executes actions in Jira, the CRM, and the billing database.*
 
+> **In plain terms:** this is a robot with its own ID badge, not a copy of the user's badge. The whole design is about which doors it can open by itself and which ones need a human to say yes first.
+
 **The turn to take up front**
 
 This case isn't won by talking about the LLM. It's won by saying, in the first minute, that the central design is the permissions model and the blast radius, and that the LLM is the least reliable component in the system. If you start with the prompt, the interview has already gone sideways.
@@ -88,6 +105,19 @@ This case isn't won by talking about the LLM. It's won by saying, in the first m
 - Volume: 50 actions a day or 50,000. It changes whether human approval is in the loop.
 
 **Architecture**
+
+```mermaid
+flowchart LR
+    A["Natural language request"] --> B["LLM planner<br/>(own identity, min scope)"]
+    B --> C["Structured plan:<br/>actions + arguments"]
+    C --> D["Schema & policy validation"]
+    D --> E{"Irreversible action?"}
+    E -- "yes" --> F["Human approval"]
+    E -- "no" --> G["Execute step<br/>(idempotent, precondition-checked)"]
+    F --> G
+    G --> H["Verify real system state"]
+    H --> I["Audit log"]
+```
 
 I separate planning from execution. The agent produces a structured, verifiable plan — a list of actions with arguments — and that plan is validated against a schema and against policy rules before anything executes. That lets you show the plan to the user, approve it, and execute deterministically. An agent that plans and executes in the same step doesn't let you intervene where it matters.
 
@@ -127,6 +157,8 @@ A dry-run mode showing the diff before applying isn't only a safety feature: it'
 
 > *We want an agent that researches a topic and produces a report with sources.*
 
+> **In plain terms:** like handing out chapters of a research paper to several assistants — each comes back with their findings and sources, and one editor stitches it all into a single, coherent report.
+
 **Why multi-agent is justified here**
 
 It meets both criteria: it's a reading task, not a writing one, and the subtasks generate a lot of volume of which little is relevant to the final synthesis. That's exactly the context isolation criterion — the subtask produces more than a thousand tokens and most of it is irrelevant to the lead.
@@ -134,6 +166,20 @@ It meets both criteria: it's a reading task, not a writing one, and the subtasks
 Say it explicitly and contrast it: if the request were "write the report across several agents," the answer would be different, because coherence across parts written by different agents breaks down.
 
 **Architecture**
+
+```mermaid
+flowchart TD
+    A["User research query"] --> B["Lead agent:<br/>decompose into facets"]
+    B --> C1["Subagent 1<br/>(own context window)"]
+    B --> C2["Subagent 2"]
+    B --> C3["Subagent N"]
+    C1 --> D["Distilled findings + sources"]
+    C2 --> D
+    C3 --> D
+    D --> E["Lead: synthesize,<br/>resolve contradictions"]
+    E --> F["Report with citations"]
+    G["Global budget:<br/>max subagents / steps / tokens"] -.-> B
+```
 
 A lead that decomposes the query into facets and dispatches subagents. The system's quality depends almost entirely on the quality of that decomposition and on the specification each subagent receives: self-contained, with explicit success criteria and a defined return format. A subagent that receives "research this" returns anything.
 
@@ -172,6 +218,8 @@ And trajectory eval: how many subagents dispatched, how much redundancy, how muc
 
 > *We have a rules engine generating suspicious transaction alerts. 95% are false positives and the analysis team can't keep up. Design something with LLMs.*
 
+> **In plain terms:** a very fast paralegal who reads every alert, lines up the evidence for and against, and hands a tidy folder to the human analyst. The AI never signs anything itself.
+
 **The correct framing**
 
 In a regulated domain, the system cannot replace the decision: it can prioritize, enrich, and document. Saying that first changes the entire conversation, because the interviewer is waiting to see whether you understand that a probabilistic model can't be the thing that closes a compliance alert.
@@ -179,6 +227,16 @@ In a regulated domain, the system cannot replace the decision: it can prioritize
 The realistic objective is reducing analysis time per alert and ordering the queue, not lowering the rules engine's false positive rate. That's a measurable, defensible objective in front of a regulator.
 
 **Architecture**
+
+```mermaid
+flowchart LR
+    A["Rules engine alert<br/>(95% false positives)"] --> B["Layer 1: deterministic<br/>enrichment (history, exposure)"]
+    B --> C["Layer 2: retrieval<br/>(similar cases, policy)"]
+    C --> D["Layer 3: LLM narrative<br/>+ priority recommendation"]
+    D --> E["Human analyst decides"]
+    E --> F["Decision + reason<br/>captured as eval/training data"]
+    F -.-> C
+```
 
 Layer one, deterministic: enriching the alert with structured data — counterparty history, account pattern, aggregate exposure. None of this needs an LLM and it delivers the most value per unit of cost.
 
@@ -218,6 +276,8 @@ This is the case where synthetic generation has a strong justification: rare typ
 
 > *We receive 100,000 invoices and contracts per month as PDFs, some scanned. We need structured field extraction.*
 
+> **In plain terms:** a sorting machine at a mail facility. The familiar, well-formed envelopes get routed automatically; the odd-looking ones get pulled aside for a smarter, and pricier, reader.
+
 **The answer that wins the question**
 
 Don't use an LLM where you don't need one. Document type classification first, and for stable-layout formats — usually most of the volume — the correct answer is a deterministic extractor or a layout model, orders of magnitude cheaper and more reliable. The LLM is reserved for the variable cases and for what failed.
@@ -225,6 +285,24 @@ Don't use an LLM where you don't need one. Document type classification first, a
 A candidate who proposes sending 100,000 PDFs to an LLM is solving the problem with the tool at hand rather than the right one.
 
 **Architecture**
+
+```mermaid
+flowchart LR
+    A["Incoming PDF"] --> B{"Text layer<br/>or scanned?"}
+    B -- "scanned" --> C["OCR"]
+    B -- "text" --> D["Type & issuer<br/>classification"]
+    C --> D
+    D --> E{"Known format?"}
+    E -- "yes" --> F["Deterministic<br/>template extractor"]
+    E -- "no / degraded" --> G["LLM extraction<br/>(schema-validated)"]
+    F --> H["Per-field confidence"]
+    G --> H
+    H --> I{"Low confidence<br/>field?"}
+    I -- "yes" --> J["Human review"]
+    I -- "no" --> K["Structured output"]
+    J --> K
+    J -.-> L["Feeds eval set /<br/>future template"]
+```
 
 Ingestion: detect whether the PDF has a text layer or is an image. OCR only for the latter, and OCR quality is the ceiling on everything downstream, so it's measured separately.
 
@@ -263,11 +341,25 @@ Plus: human referral rate, which is the system's economic metric, and its calibr
 
 > *We want an assistant that answers questions about our monorepo and proposes changes.*
 
+> **In plain terms:** less a search engine returning a similar-looking snippet, more a colleague who actually opens the right files, follows who calls what, and only then proposes a change — checked by running the tests, not by asking the model if it's sure.
+
 **Why code retrieval is different**
 
 Retrieval over code isn't retrieval over text. Structure matters: cutting a function in half produces a useless chunk, and relevance isn't semantic similarity but dependency relationship. The file you need to understand a function often looks nothing like it.
 
 **Architecture**
+
+```mermaid
+flowchart LR
+    A["Question or<br/>change request"] --> B["Agent navigates:<br/>find symbol, read file,<br/>find references, git history"]
+    B --> C["Hybrid index +<br/>dependency graph"]
+    C --> B
+    B --> D["Propose code change"]
+    D --> E["Run tests in sandbox"]
+    E --> F{"Tests pass?"}
+    F -- "yes" --> G["Human review / merge"]
+    F -- "no" --> B
+```
 
 Chunking by syntactic units — function, class, method — preserving imports and signature in each chunk. A syntax tree parser, not a text splitter.
 
@@ -307,6 +399,8 @@ Metrics: resolution rate, but measured at k attempts and not one, because run-to
 
 > *We want business people to ask questions in natural language and get numbers from the warehouse.*
 
+> **In plain terms:** instead of letting the model write any SQL against 800 raw tables, you hand it a small, pre-approved phrasebook of metrics and dimensions. It composes sentences from that phrasebook instead of improvising in a language it might get wrong.
+
 **The specific risk of this case**
 
 This is the case where a wrong answer is more dangerous than no answer, because the output is a number that looks authoritative and someone is going to put it on a board. A badly-written paragraph is noticeable; a botched JOIN returning 40% fewer rows is not.
@@ -314,6 +408,20 @@ This is the case where a wrong answer is more dangerous than no answer, because 
 That's why the design revolves around verification and around restricting the query space, not around the quality of the generated SQL.
 
 **Architecture**
+
+```mermaid
+flowchart LR
+    A["Business question<br/>in natural language"] --> B["Semantic layer:<br/>approved metrics & dimensions"]
+    A --> C["Schema context retrieval<br/>(descriptions, past queries)"]
+    B --> D["SQL generation"]
+    C --> D
+    D --> E["Static validation:<br/>parse, permitted tables,<br/>EXPLAIN cost, row/time limits"]
+    E --> F{"Passes checks?"}
+    F -- "no" --> G["Reject / ask user<br/>to disambiguate"]
+    F -- "yes" --> H["Execute query"]
+    H --> I["Sanity checks<br/>(cardinality, ranges)"]
+    I --> J["Result + SQL + assumptions shown"]
+```
 
 A semantic layer before the LLM. Instead of letting it write free SQL against 800 tables, you expose a bounded set of metrics, dimensions, and joins already defined and validated by the data team. The model composes over that vocabulary. That shrinks the error space massively and makes the system explainable.
 
@@ -349,11 +457,23 @@ And a metric almost nobody proposes that's key here: rate of incorrect-but-plaus
 
 > *We serve an open-weight model to several customers on different plans. Design the inference system.*
 
+> **In plain terms:** like a kitchen serving many tables at once. You want to slot a new order into an already-cooking batch the moment a spot frees up, instead of waiting for the whole table's meal to finish before starting the next one.
+
 **Structure of the answer**
 
 Queue with priority, scheduler, admission policy, execution, output streaming, and observability. The decisions they want to hear are three: how long I wait to assemble a batch, what I do with requests of very different lengths, and how I stop a long prompt from blocking everyone.
 
 **The technical core**
+
+```mermaid
+flowchart LR
+    A["Requests from<br/>multiple tenants"] --> B["Admission policy<br/>+ plan-based priority queue"]
+    B --> C["Continuous batching<br/>scheduler"]
+    C --> D["PagedAttention KV cache<br/>(per-tenant isolated blocks)"]
+    D --> E["Chunked prefill<br/>interleaved with decode"]
+    E --> F["Streamed output"]
+    C --> G["Per-tenant cost &<br/>SLO observability"]
+```
 
 Continuous batching, not static. The scheduler adds new requests to the in-flight batch after each forward pass, as soon as a sequence finishes, instead of waiting for the entire batch. That eliminates the GPU idle caused by trailing sequences of a static batch. The Orca paper called it iteration-level scheduling and it's the main reason for vLLM's throughput jump over a naive PyTorch loop.
 
@@ -387,11 +507,24 @@ And an architectural precision: if you route to different models by complexity, 
 
 > *We have six teams building LLM features and none of them measures anything. Design the platform.*
 
+> **In plain terms:** giving every team a shared flight recorder and a shared report card, so nobody has to invent their own logging — and so an incident in one place can become a test case everywhere.
+
 **Why this case shows up**
 
 It appears increasingly in senior or tech lead interviews, because it's the real problem of companies that went from one pilot to six. And it's a platform question, not a model question: what's being evaluated is whether you can design something other teams will adopt.
 
 **Architecture**
+
+```mermaid
+flowchart LR
+    A["Team's LLM feature"] --> B["Thin internal SDK<br/>(OTel GenAI conventions)"]
+    B --> C["Collector:<br/>sampling, PII filtering"]
+    C --> D["Trace store"]
+    D --> E["Dataset layer:<br/>promote traces to eval cases"]
+    E --> F["Eval runner in CI<br/>(shared + custom evaluators)"]
+    F --> G["CI gate<br/>(optional to mandatory)"]
+    D --> H["Cost attribution<br/>per team / feature"]
+```
 
 Foundation: standardized tracing with OpenTelemetry's GenAI Semantic Conventions, which define span names and the `gen_ai.*` namespace for model invocations, tool execution, agent runs, retrieval, and memory. Using the standard instead of a vendor SDK avoids lock-in to a proprietary format and lets you change backends without rewriting queries.
 
@@ -427,6 +560,8 @@ Not by traces ingested. By: how many teams have a CI gate, how many incidents be
 
 > *We want a phone agent handling first-level queries.*
 
+> **In plain terms:** a phone call feels broken after about a second of silence, so listening, thinking, and speaking all have to overlap in a stream — nothing can wait politely for the previous step to fully finish.
+
 **What changes everything**
 
 The latency budget. In a phone conversation, more than roughly 800 milliseconds of silence reads as the system having hung, and the user talks over it. That turns the design into a latency problem with an LLM inside, not an LLM problem with latency as a secondary constraint.
@@ -434,6 +569,16 @@ The latency budget. In a phone conversation, more than roughly 800 milliseconds 
 The pipeline has three chained stages — speech recognition, reasoning, speech synthesis — and the budget is split across all three. Any extra step in the middle has to be justified in milliseconds.
 
 **Architecture**
+
+```mermaid
+flowchart LR
+    A["Caller audio"] --> B["Streaming ASR<br/>(partial transcript)"]
+    B --> C["LLM reasoning<br/>(token streaming)"]
+    C --> D["Streaming TTS<br/>(starts on first full sentence)"]
+    D --> E["Caller hears response"]
+    E -. "interruption" .-> B
+    F["Caller ID"] -. "preload in parallel" .-> C
+```
 
 Streaming across all three stages: partial transcription while the user speaks, generation with token streaming, and synthesis that starts speaking on the first complete sentence rather than waiting for the whole answer. Perceived latency depends on the first sound, not the last.
 
@@ -469,11 +614,29 @@ And one specific to the channel: abandonment rate, which is the business metric 
 
 > *We classify five million items per month into 40 categories. An outsourced team does it today. Replace them.*
 
+> **In plain terms:** don't call in an expensive specialist for a task a simple rulebook already handles. Use the cheapest tool that gets each item right, and only pass the genuinely hard cases up the chain.
+
 **Why this case rewards restraint**
 
 At five million items a month, the difference between approaches is orders of magnitude in cost, not percentages. It's the case where proposing the largest model is straightforwardly the wrong answer, and where the candidate who starts by calculating cost per item out loud has already earned half a point.
 
 **Cascade architecture**
+
+```mermaid
+flowchart LR
+    A["Incoming item"] --> B["Level 1: rules /<br/>deterministic match"]
+    B --> C{"Confident?"}
+    C -- "yes" --> Z["Classified"]
+    C -- "no" --> D["Level 2: small<br/>trained classifier"]
+    D --> E{"Confident?"}
+    E -- "yes" --> Z
+    E -- "no" --> F["Level 3: LLM"]
+    F --> G{"Confident?"}
+    G -- "yes" --> Z
+    G -- "no" --> H["Level 4: human"]
+    H --> Z
+    H -.-> I["Feeds back into<br/>training dataset"]
+```
 
 Level one: rules and deterministic matching for the obvious. In real classification, a large fraction of volume is trivial and needs no model.
 
@@ -511,11 +674,24 @@ And in handling imbalance: 40 categories are never balanced. Macro metrics and r
 
 > *A new model is out, cheaper and faster. Migrate us.*
 
+> **In plain terms:** like changing a key supplier — you don't switch the whole company overnight. You run the new one side by side with the old, quietly compare the results, and only then swap gradually, with an easy way back if something breaks.
+
 **The prerequisite**
 
 An evaluation suite that already runs on the current model and reflects real traffic. Without it, migration is blind and the correct answer to the question is "we can't migrate yet, and that's the first problem to solve." Saying that is a valid, strong answer — not an evasion.
 
 **Process**
+
+```mermaid
+flowchart LR
+    A["Old model"] --> C["Offline eval:<br/>same dataset, compared<br/>by segment"]
+    B["New model"] --> C
+    C --> D["Shadow mode:<br/>scored on real traffic,<br/>not shown to users"]
+    D --> E["Gradual % rollout<br/>with per-cohort monitoring"]
+    E --> F{"Regression<br/>detected?"}
+    F -- "yes" --> G["Instant rollback"]
+    F -- "no" --> H["Full migration"]
+```
 
 Run both models over the same dataset and compare **by segment, never on average**. The average hides concentrated regressions: a model can improve two points in aggregate and completely break a query type that's 5% of traffic but 40% of value.
 
