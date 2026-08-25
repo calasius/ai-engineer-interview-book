@@ -53,6 +53,13 @@ Hybrid retrieval with RRF, cross-encoder reranking, bounded top-k. Generation wi
 
 Explicit fallback: if retrieval confidence is below threshold, the assistant says it doesn't have that information and offers escalation. That's preferable to 8% plausible-and-wrong answers.
 
+**The mechanics**
+- Parent-child chunking, step by step: split each document into parents first (a section, ~500–1500 tokens), then split each parent into children (a sentence or two, ~50–150 tokens). Each child carries a `parent_id` in its metadata. Only children get embedded and go into the vector index. At query time you search over children, take the winning child's `parent_id`, and fetch the parent from a plain document store to hand to the LLM — deduping if two winning children share a parent.
+- Anaphora resolution in practice: before searching, a separate (often small and fast) LLM call receives the last 2–4 conversation turns plus the new question and returns a standalone rewrite. That rewrite — not the original — is what gets embedded and searched. Some systems skip the call when a cheap classifier decides the question is already self-contained.
+- Hybrid retrieval + RRF: two searches run in parallel over the same corpus — dense vector similarity and lexical search (BM25 over an inverted index, e.g. Elasticsearch/OpenSearch). Reciprocal Rank Fusion combines the two ranked lists without normalizing scores: each document's fused score is the sum of `1 / (k + rank)` across every list it appears in (k is a constant, usually 60). A document that ranks well in either list rises to the top.
+- Cross-encoder reranking: the embedding model (bi-encoder) scores query and document independently, which is fast but lossy. A cross-encoder instead takes the query and one candidate document concatenated as a single input and outputs one relevance score per pair — much more accurate, much slower, which is why it only runs over the top 20–50 candidates the first-stage retrieval already narrowed down.
+- Code-verifiable span citations: the model emits citations as markers like `[doc_id:start_char-end_char]` next to each claim. A separate, non-LLM step then checks mechanically that the span exists in the cited document and that its text actually supports the claim (string match or a lightweight entailment check) — never by asking the model if it's sure.
+
 **The decisions that define the answer**
 - Currency over similarity: a deprecated document can be the most semantically similar and the worst possible answer. The currency filter goes before the search, not as post-hoc reordering.
 - Code-verifiable citations, not prompt-requested. A model that invents a citation is worse than one that doesn't cite.
@@ -127,6 +134,11 @@ The agent gets its own identity, distinct from the user's, with minimum scope pe
 
 Allow-list of operations instead of generic executors. A tool that executes arbitrary SQL is a vulnerability shaped like a feature.
 
+**The mechanics**
+- Plan-then-execute: the LLM's first-step output is structured JSON matching a fixed schema — a list of `{tool, arguments, reasoning}` objects. That JSON is validated against the schema and against a policy table (which tools/argument combinations this user or role may invoke) before any tool actually runs. Execution is a separate, deterministic loop that walks the validated plan step by step; the LLM isn't consulted again mid-execution unless a step fails and re-planning is triggered.
+- Idempotency in practice: every plan gets a unique request ID generated once, and every tool call derived from it carries an idempotency key (request ID plus step index). The destination system, or a thin middleware layer in front of it, records which keys it has already processed; a retry carrying the same key returns the stored result instead of creating a second ticket or charge.
+- Precondition validation: before executing step N, the executor re-reads the destination system's *current* state — not the plan's assumption about it — and confirms it still matches what step N expects (the ticket is still open, the record hasn't changed since planning). A mismatch aborts the step and triggers re-planning instead of executing against a stale assumption.
+
 **Failure modes and mitigations**
 - Indirect injection from ticket content the agent reads: the radius is bounded by least privilege and human approval for the irreversible, not by a classifier.
 - Partially executed action after a mid-plan failure: idempotency plus per-step state so you can resume or compensate.
@@ -187,6 +199,11 @@ Each subagent has its own context window, does its searches, and returns distill
 
 Global budget: maximum subagents, maximum steps per subagent, and a total token cap. Without it the system opens fifty branches for a one-line question, which is the default behavior for the first few months.
 
+**The mechanics**
+- Decomposition into facets: one LLM call, given the research question, returns a structured list of sub-questions along with, for each, what a good answer would need to cover. That list is what gets dispatched — one subagent invocation per facet, each receiving only its own facet plus the minimum shared context, not the full original conversation.
+- Subagent isolation: each subagent runs as its own independent LLM session with its own context window. Its intermediate searches and dead ends live only inside that call and are discarded; it returns a compact structured object — findings plus sources, not a transcript — back to the lead. That's what keeps the lead's context small even after each subagent burns thousands of tokens getting there.
+- Budget enforcement: a shared counter (subagents spawned, total steps, total tokens or cost) lives outside any single LLM call, in the orchestrating code. Every subagent invocation checks it before running, and the decomposition step itself is capped in how many facets it may emit — enforced in the harness, not requested through a system prompt.
+
 **The numbers to say out loud**
 - It costs roughly 15x a standard chat. Only justified when the value of the result exceeds that spend.
 - Anthropic reports a lead-Opus-with-Sonnet-subagents system outperformed single-agent by more than 90% on their internal research eval, attributed to token usage and to distributing reasoning across independent windows.
@@ -245,6 +262,11 @@ Layer two, retrieval: recovering similar historical cases with their final dispo
 Layer three, LLM: generates a narrative summary of the alert with the evidence supporting it and the evidence contradicting it, plus a priority recommendation with cited justification. Never a closing decision.
 
 Layer four: the analyst decides, and their decision plus the reason are captured as training and evaluation data. That's the system's real flywheel.
+
+**The mechanics**
+- Deterministic enrichment: plain queries — SQL, feature-store lookups — against existing systems, no model involved, pull counterparty history, aggregate exposure, and known account patterns into a structured object attached to the alert. It runs first because it's cheap and because the LLM layer should reason over facts already assembled, not ask for them mid-generation.
+- Historical case retrieval: a hybrid search, as in case 1, over a database of past alerts each tagged with its final disposition and typology code. Entity IDs and typology codes are applied as exact-match filters before the semantic search runs, since those are the fields analysts actually query on.
+- Full audit trace: every recommendation is logged as one immutable record — the exact prompt sent, model version, every retrieved document, and the enrichment data used — keyed by a request ID and retained per the regulator's policy. That record is what lets someone reconstruct, months later, exactly why the system prioritized a given alert.
 
 **The constraints to name**
 - Auditability: every recommendation must be reconstructible. Full trace with inputs, prompt version, model version, and retrieved context, retained per the regulator's policy.
@@ -312,6 +334,11 @@ Extraction with per-field confidence, not global. A document where 90% of fields
 
 Routing to human review by low-confidence field. Corrections feed the evaluation dataset and eventually a fine-tune or a new template.
 
+**The mechanics**
+- Detecting text layer vs. scanned: PDF libraries (e.g. `pdfplumber`, `PyMuPDF`) expose whether a page holds real text objects or is just an embedded image. Near-zero or garbled extracted text routes that page to OCR (Tesseract, or a cloud OCR API), which rasterizes it and reads it as an image.
+- Per-field confidence: a template extractor derives it from how well the document matched the expected layout for that field. An LLM extractor typically adds a second pass asking for a confidence per field — calibrated against a held-out labeled set (e.g. with temperature scaling) so "80% confident" actually correlates with roughly 80% accuracy, rather than trusting the raw, uncalibrated number.
+- Literal grounding check: after extraction, each field's value is checked against the raw OCR/text output — does that string, or a close fuzzy match allowing for OCR noise, actually appear in the source near where the field was extracted from. A miss is flagged regardless of the stated confidence, since it's a strong hallucination signal.
+
 **Cost and latency**
 
 This case almost always tolerates latency, so the batch API is the primary lever and is usually much cheaper. Asynchronous processing with a queue. Cost per document is the metric project viability will depend on, and it's worth calculating out loud: input tokens per page, number of pages, plus OCR cost.
@@ -368,6 +395,11 @@ Hybrid index, because symbol names are the canonical case where lexical wins: se
 The agent doesn't preload context: it navigates. Tools for find symbol, read file, find references, view git history. That's just-in-time exploration, which in a large monorepo is the only viable option because the relevant context neither fits nor can be guessed in advance.
 
 For change proposals: the agent edits and runs the tests. That's the happy case of agent evaluation, because you have executable ground truth.
+
+**The mechanics**
+- Syntactic chunking: a parser (tree-sitter is the common choice, since one library covers most languages) builds an actual syntax tree of each file. Chunks are cut at tree-node boundaries — a function, a class, a method — never mid-block, and each is stored with its enclosing imports and signature attached, so it reads standalone even out of file context.
+- Dependency/call graph: built by static analysis over the same syntax trees — for each function, what it calls and what calls it; for each file, its import graph. It's a separate index from the text/embedding one, queried by symbol name rather than similarity.
+- Agent navigation as tool calls: the agent isn't handed a pre-loaded context window of "relevant" code. It's given callable tools — `find_symbol(name)`, `read_file(path)`, `find_references(symbol)`, `git_log(path)` — and decides turn by turn what to call next based on what it's read so far. That's what "just-in-time" retrieval means mechanically: it's interleaved with reasoning, not fetched once upfront.
 
 **The domain's hidden asset**
 
@@ -431,6 +463,11 @@ Generation with layered validation: SQL parsing, a check that it only touches pe
 
 Presentation of the result alongside the generated SQL and the assumptions made. The business user doesn't read SQL, but the analyst auditing it does, and that's what makes the system adoptable.
 
+**The mechanics**
+- Semantic layer: a config maintained by the data team (dbt Metrics, Cube, LookML, or a hand-rolled YAML) defining a fixed vocabulary of metrics, dimensions, and how they join — "active_users" is defined once as a specific query pattern, not inferred by the model from raw table names. The LLM's job narrows to composing over this vocabulary; the semantic layer's own engine turns that composition into the actual SQL, so the model may never write a raw JOIN.
+- Schema context retrieval: table and column descriptions, plus previously-approved (question, SQL) pairs, are embedded and searched the same way as in RAG, then injected into the prompt as few-shot examples.
+- Static validation before execution: the generated SQL is parsed (e.g. with `sqlglot`) into its syntax tree without running it, checked against an allow-list of tables and columns, and sent to the warehouse's `EXPLAIN` to get an estimated row/byte scan cost. An estimate over threshold gets rejected before it ever touches real compute.
+
 **Failure modes**
 - Business ambiguity: "active users" means different things to two teams. Mitigation: the semantic layer is where this is resolved, not the prompt. If the term is ambiguous, the system asks.
 - Join fan-out duplicating rows and tripling the total: sanity checks on the result (expected cardinality, plausible ranges).
@@ -480,6 +517,11 @@ Continuous batching, not static. The scheduler adds new requests to the in-fligh
 PagedAttention for KV cache memory in blocks, with a page table per sequence, analogous to virtual memory. It solves fragmentation and additionally allows sharing blocks between sequences with a common prefix, which is what makes prefix caching cheap.
 
 Chunked prefill for the conflict between a new request's TTFT and the ITL of those currently decoding: the prompt is split into ranges and interleaved with decode steps. It trades a little TTFT for one against stability for all.
+
+**The mechanics**
+- Continuous batching, concretely: the scheduler keeps a pool of in-flight sequences. After every forward pass — one decoding step — it evicts sequences that just finished (EOS or max length) and immediately admits waiting requests into those freed slots before the next forward pass runs. Batch composition can change every single step; nobody waits for the slowest sequence in the batch to finish.
+- PagedAttention, concretely: each sequence's KV cache is split into fixed-size blocks (e.g. 16 tokens), and a per-sequence block table maps logical positions to physical blocks in GPU memory — the same indirection a virtual-memory page table gives an OS. Blocks are allocated on demand rather than reserved for a worst-case length, so there's no padding waste, and blocks holding an identical shared prefix (e.g. a common system prompt) can be referenced by multiple sequences instead of duplicated.
+- Chunked prefill, concretely: rather than running a new request's whole prompt through the model in one giant forward pass — which would stall every sequence currently mid-decode — the prompt is split into fixed-size chunks (e.g. 512 tokens), and each chunk is processed in the same batched forward pass alongside other sequences' decode steps, repeated until the whole prompt is consumed.
 
 **What multi-tenancy adds**
 - Fairness: without an admission policy, a tenant with long prompts degrades everyone. Per-tenant quotas and plan-based queue priority.
@@ -536,6 +578,12 @@ Dataset layer: promoting production traces to evaluation cases in one click. Tha
 
 An eval runner that executes in CI against the datasets, with shared evaluators (deterministic and versioned judges) and per-team custom evaluators.
 
+**The mechanics**
+- OTel GenAI semantic conventions, concretely: OpenTelemetry defines standard span names — a span per model call, per tool execution, per agent run — and a `gen_ai.*` attribute namespace (`gen_ai.request.model`, `gen_ai.usage.input_tokens`, and so on) that any backend understands. Teams instrument by wrapping model and tool calls with these spans instead of inventing their own field names, which is what makes swapping the backend later a non-event.
+- Thin SDK: a small wrapper library a team imports that auto-creates the right spans and attributes around their existing LLM client calls — often a decorator or a drop-in client replacement — so instrumenting a new feature is a few lines, not a design decision each team makes from scratch.
+- Content in events, not attributes: prompt and completion text are attached as span *events* (a timestamped payload) rather than span *attributes* (indexed key-value fields with size limits). That distinction matters because the OTel Collector can drop or redact event payloads before they leave the network boundary, without touching application code.
+- Dataset promotion: a UI or API action that copies one production trace's input, retrieved context, and output into a versioned evaluation dataset as a new test case — typically with a human adding the expected answer at the same time. That's the literal mechanism turning "we had an incident" into "we now have a regression test."
+
 **The platform decisions**
 - Open standard over proprietary SDK, so you don't redo everything when the vendor changes.
 - Versioned judges with measured human agreement, published as a shared artifact. A judge without agreement measurement is an invented metric propagating to six teams.
@@ -587,6 +635,11 @@ Aggressive end-of-turn detection with interruption handling: the user has to be 
 Precomputed retrieval where possible: on caller identification, preload their context in parallel with the greeting rather than fetching it once they've asked.
 
 A small, fast model for the main flow, escalating to a larger one only on branches that need it — and if escalation adds perceptible latency, cover it with natural conversational filler while it resolves.
+
+**The mechanics**
+- Streaming ASR: the recognizer emits partial transcripts continuously as audio arrives, over a persistent connection (e.g. a WebSocket), instead of waiting for the caller to finish speaking. The system can start reasoning about likely intent before the utterance is even complete, though final generation usually still waits for an end-of-turn signal.
+- Streaming generation + streaming TTS: the LLM emits tokens one at a time; a sentence-boundary detector — usually simple punctuation-based segmentation — watches that stream and, the moment a full sentence is available, sends just that sentence to the speech synthesizer, which starts producing audio for it while the LLM is still generating the next one. The latency the caller perceives is the time to the *first* sentence, not the whole response.
+- Interruption handling: a voice activity detector (VAD) continuously monitors the caller's microphone even while the agent is speaking. The instant it detects the caller talking, the system cancels the in-flight TTS audio stream and stops sending new audio, and typically discards whatever the LLM was still generating for that turn.
 
 **Channel-specific failure modes**
 - Transcription errors on names, ID numbers, and addresses, which is exactly what a call center needs to capture correctly. Mitigation: explicit confirmation of critical data, and validation against known format.
@@ -648,6 +701,11 @@ Level four: human for what the LLM can't resolve either, with those decisions fe
 
 The cascade design *is* the answer. Each level has a calibrated threshold and a known cost per item, and total cost is the weighted sum.
 
+**The mechanics**
+- Level 1 rules: a deterministic lookup — regex/keyword matches, or a decision table on structured fields (sender, amount, existing tags) — that handles the clearly obvious cases with no model call at all, usually just an ordered set of conditions checked before anything else runs.
+- Level 2 small classifier: a compact model (a fine-tuned encoder such as DistilBERT, or even a classical model like logistic regression over TF-IDF features) trained on the historical labeled dataset from the outsourced team. It outputs a probability per category; the max probability is the raw confidence score, but that score has to be calibrated (e.g. temperature scaling or isotonic regression against a held-out set) so "70% confident" actually means roughly 70% of those predictions are correct — an uncalibrated softmax output routinely overstates confidence.
+- Cascade routing: each level's confidence is compared against a threshold specific to that level, set from the cost-of-error analysis. Below threshold, only that item — not the whole batch — passes to the next level. The final human decision at level 4 is appended to the training set used to periodically retrain level 2's classifier.
+
 **Where the real work is**
 
 In threshold calibration, not the model. Each threshold defines a point on the cost-versus-error curve, and the choice depends on what a misclassification costs that business. That number has to be asked for: if an error costs cents, the cascade is aggressive; if it costs a fine, it's conservative.
@@ -700,6 +758,10 @@ Shadow mode over real traffic: the new model processes the same requests without
 Gradual percentage rollout with instant rollback capability, and monitoring differentiated by cohort.
 
 Watch output format and tool calling especially, which is where things break most between model families. A model that follows instructions equally well can have completely different function-calling behavior.
+
+**The mechanics**
+- Shadow mode, concretely: incoming production requests are duplicated. The primary request is served by the current model as always; asynchronously, and without blocking the response to the user, a copy of the same request is also sent to the new model. Its output is logged and scored by the same automated evaluators used offline, but never shown to the user — this runs over real traffic precisely because that's the only way to see the actual input distribution, not a curated eval set.
+- Segment-level comparison, concretely: before computing any aggregate metric, every example in the eval set — and every shadowed request — is tagged with its segment (query type, customer tier, language, whatever dimension matters for this product). Metrics are computed per segment first, and the aggregate is reported alongside the breakdown, specifically so a regression concentrated in a small-but-important segment doesn't get averaged away by a larger segment that improved.
 
 **What almost nobody mentions**
 
