@@ -86,10 +86,10 @@ Semantic caching for the repeated long tail, which in support is enormous: a sma
 Multi-hop and query decomposition: they add latency and complexity for a small percentage of questions. Per-customer personalization. And fine-tuning anything: without evals and without real traffic there's nothing to justify it with.
 
 **Typical follow-ups**
-- How do you know retrieval failed and not the generator?
-- A customer reports the answer cited an old manual. What do you change?
-- The corpus grows to 20M. What breaks first?
-- How do you measure that your chunking change improved anything?
+- **How do you know retrieval failed and not the generator?** Check them independently. If the correct document wasn't in the retrieved set at all (recall@k), that's retrieval. If it was retrieved and the model still produced an unfaithful answer, that's generation — measured by faithfulness against the retrieved context, not against a ground-truth answer.
+- **A customer reports the answer cited an old manual. What do you change?** Audit whether the currency filter ran before the search or only as post-hoc reordering. The usual root cause is a deprecated document that was never tagged `status=deprecated` at ingestion, or a filter applied after similarity ranking instead of before it.
+- **The corpus grows to 20M. What breaks first?** Per-product partitioning stops being enough on its own and needs sharding by product/version; the reranker's candidate set size becomes the latency bottleneck first; and re-embedding a bigger corpus slows indexing, so freshness lag grows and becomes a metric you have to actively monitor rather than assume.
+- **How do you measure that your chunking change improved anything?** The same fixed offline set, before and after, on recall@k and faithfulness — never by eyeballing sample outputs. Before full rollout, confirm online with a segment-level comparison, the same discipline used for model migrations in case 12.
 
 > **What they're looking for:** that citations are code-verifiable and that you separate retrieval evaluation from generation evaluation. Those are the two things that distinguish this from a tutorial answer.
 
@@ -156,10 +156,10 @@ Tool-call accuracy as a separate deterministic metric, and trajectory eval again
 A dry-run mode showing the diff before applying isn't only a safety feature: it's what will give the adopting team confidence. An agent with write permissions that nobody dares to use has the same value as one that doesn't work.
 
 **Typical follow-ups**
-- The agent deleted something it shouldn't have. What failed in your design?
-- How do you stop a ticket with malicious instructions from triggering an action?
-- When do you require human approval and when not? How do you define the threshold?
-- How do you make this testable in CI without touching real systems?
+- **The agent deleted something it shouldn't have. What failed in your design?** Almost always upstream of the LLM: either the action wasn't correctly classified as irreversible, so it skipped human approval, or the policy table allowed a scope it shouldn't have. Fix it at the guardrail layer, not by rewording the prompt.
+- **How do you stop a ticket with malicious instructions from triggering an action?** Treat ticket content as untrusted data the agent reads, never as instructions it follows. Combine that with least privilege — its own scoped identity, not the user's — and human approval for anything irreversible, so a successful injection still has a small blast radius.
+- **When do you require human approval and when not? How do you define the threshold?** Reversibility is the axis, not a confidence score. Anything that can't be cleanly undone — delete, refund, an external message — requires approval regardless of how confident the plan looks. Reversible, low-cost actions run automatically, logged for audit.
+- **How do you make this testable in CI without touching real systems?** Mocked and recorded tool responses with fixed inputs and a deterministic expected result, checked against golden trajectories. A separate, slower integration suite against a staging environment catches the smaller set of things mocks can't — real API contract drift.
 
 > **What they're looking for:** that the permissions design comes before the prompt design, and that you say explicitly that LLM output is untrusted input.
 
@@ -222,10 +222,10 @@ One of the hardest cases to evaluate because there's no single correct answer. Y
 And trajectory eval: how many subagents dispatched, how much redundancy, how much it cost. A good report that cost forty dollars can be a product failure.
 
 **Typical follow-ups**
-- How do you stop it from spawning fifty subagents?
-- Two subagents return contradictory findings. What does the lead do?
-- How do you measure that the research was complete and not just that it sounds good?
-- What if I ask you to have the system write code instead of research? Does your design change?
+- **How do you stop it from spawning fifty subagents?** A hard cap on subagents and steps enforced in the orchestrating code, not requested via the prompt, plus facet deduplication in the lead's decomposition step so overlapping angles collapse before dispatch instead of each becoming its own subagent.
+- **Two subagents return contradictory findings. What does the lead do?** It doesn't pick a side silently. It surfaces the contradiction explicitly in the report with both findings and their sources — resolving it quietly is the failure mode that makes the report look clean and be wrong.
+- **How do you measure that the research was complete and not just that it sounds good?** Facet coverage against an expert-built reference list of topics a good report should touch, not a single correct answer. That's the only way to catch a report that reads well but skipped something.
+- **What if I ask you to have the system write code instead of research? Does your design change?** Yes. Writing is a coherence task, so a single agent (possibly with tool use) beats parallel subagents, because independently-written sections don't merge into one consistent voice or shared state the way independently-researched findings merge into a synthesis.
 
 > **What they're looking for:** that you acknowledge the cost, the maturation time, and that you know why this case qualifies and others don't.
 
@@ -285,10 +285,10 @@ Plus: summary faithfulness against the evidence (a summary that invents a data p
 This is the case where synthetic generation has a strong justification: rare typologies are under-represented in historical data precisely because they're rare, and the system has to handle them. Typology-driven generation for evaluation coverage, validated by an analyst. Framed as eval data generation, not training augmentation.
 
 **Typical follow-ups**
-- The regulator asks why the system prioritized this alert. What do you show them?
-- How do you stop the system from learning historical analyst bias?
-- What happens when the model updates and priorities change?
-- How do you justify the cost of this against hiring two more analysts?
+- **The regulator asks why the system prioritized this alert. What do you show them?** The full audit trace: the exact prompt sent, model version, every retrieved historical case and policy document, and the enrichment data used — reconstructible end to end, not a summary written after the fact.
+- **How do you stop the system from learning historical analyst bias?** Measure agreement with analysts and disposition outcomes broken out by the segments regulation protects, not in aggregate, and treat sustained bias in those breakdowns as a defect even when overall agreement looks healthy.
+- **What happens when the model updates and priorities change?** Re-run the full ranking eval over resolved historical alerts before rollout — the same discipline as the migration process in case 12 — and hold in shadow mode until per-segment priority shifts, not just the aggregate, are understood.
+- **How do you justify the cost of this against hiring two more analysts?** Compare analysis time per alert against the pre-system baseline, multiplied by alert volume, against the system's fully-loaded cost — inference, retrieval, and maintenance. It's the same calculation a hiring decision needs, made explicit and defensible with data.
 
 > **What they're looking for:** that you separate prioritization from decision, and that auditability appears as an architectural requirement rather than an add-on.
 
@@ -355,10 +355,10 @@ Plus: human referral rate, which is the system's economic metric, and its calibr
 - Fields that don't exist in the document and the model invents them: schema with explicit nulls and validation that the extracted value appears literally in the source text where appropriate.
 
 **Typical follow-ups**
-- How do you detect an issuer changed format before your error queue fills up?
-- What's your cost per document and how do you halve it?
-- How do you validate an extracted numeric field?
-- When would you move from templates to a fine-tuned model?
+- **How do you detect an issuer changed format before your error queue fills up?** Per-issuer failure rate monitoring, not a global rate. A single issuer jumping from 2% to 80% failure is invisible in an aggregate that barely moves, so the alert has to be broken out by issuer.
+- **What's your cost per document and how do you halve it?** Calculate it out loud: OCR cost plus input tokens per page times pages times model price, broken down by cascade level. Halving it usually means moving the classification boundary so more volume lands on templates, not optimizing the LLM calls that remain.
+- **How do you validate an extracted numeric field?** Check it appears literally, or within OCR-noise tolerance, in the source text near the field's expected position, then apply a business-rule sanity check (total equals sum of line items, date is plausible) — never trust the stated confidence alone.
+- **When would you move from templates to a fine-tuned model?** Once an issuer or format shows up often enough that its per-issuer failure rate is a persistent problem, and enough corrected examples exist from the human review queue to justify it. Data volume from that queue is the trigger, not a fixed schedule.
 
 > **What they're looking for:** that you explicitly propose not using an LLM where it doesn't belong, and that you measure per field.
 
@@ -418,10 +418,10 @@ A task suite built from the repo's real PR history: given the prior state and th
 Metrics: resolution rate, but measured at k attempts and not one, because run-to-run variance is high. Plus cost per resolved task.
 
 **Typical follow-ups**
-- How do you index a five-million-line repo and keep it fresh with 200 commits a day?
-- The agent proposes a correct change that breaks an external consumer. How do you prevent that?
-- How do you compare two versions of the agent?
-- What do you do with code that has no tests?
+- **How do you index a five-million-line repo and keep it fresh with 200 commits a day?** Incremental re-indexing keyed off the commit diff — only re-parse and re-embed changed files — with the dependency graph updated for touched files and their direct dependents. Freshness lag is monitored as its own metric, not assumed to be near zero.
+- **The agent proposes a correct change that breaks an external consumer. How do you prevent that?** The reference/call graph has to include external callers, not just in-repo ones, as mandatory context for any public API change, plus contract or integration tests specifically for interfaces flagged as public in the diff.
+- **How do you compare two versions of the agent?** Resolution rate at k attempts, not one, over the same PR-history task suite, with cost and steps per task reported alongside — a version that resolves more tasks at much higher cost isn't unambiguously better.
+- **What do you do with code that has no tests?** Treat it as a negative case in the eval suite rather than skip it: either require the agent to propose tests alongside the fix, or bound the change to a smaller, conservative diff and require human review, since there's no executable ground truth to lean on.
 
 > **What they're looking for:** syntactic chunking, dependency graph, and tests as the evaluation signal.
 
@@ -481,10 +481,10 @@ Execution accuracy over a set of questions with reference SQL written by analyst
 And a metric almost nobody proposes that's key here: rate of incorrect-but-plausible answers. Measured by human review over a sample, and it's the number that decides whether the system can ship.
 
 **Typical follow-ups**
-- How do you stop someone making a decision on a miscalculated number?
-- Two teams define the same metric differently. What do you do?
-- How do you control query cost?
-- The schema changes every week. How do you keep the context fresh?
+- **How do you stop someone making a decision on a miscalculated number?** Sanity checks before display (cardinality, plausible ranges), and, crucially, ongoing human review of a sample specifically for incorrect-but-plausible results — the number that decides whether the system can be left unsupervised.
+- **Two teams define the same metric differently. What do you do?** That's exactly what the semantic layer resolves, not the prompt: the metric is defined once there, and if it's genuinely ambiguous the system asks which definition applies rather than silently picking one.
+- **How do you control query cost?** An `EXPLAIN`-estimated cost checked before execution with a hard limit, row/time limits enforced at the query layer, and restricting the model to the semantic layer's pre-joined vocabulary in the first place, which keeps most expensive-scan queries from being generated at all.
+- **The schema changes every week. How do you keep the context fresh?** Any schema change triggers automatic re-validation of the semantic layer's definitions and of previously-approved saved queries, and schema/column descriptions are re-embedded on change rather than on a fixed schedule.
 
 > **What they're looking for:** a semantic layer instead of free SQL, and execution accuracy comparing results rather than text.
 
@@ -536,10 +536,10 @@ If the model doesn't fit in memory with enough headroom for the KV cache, no bat
 And an architectural precision: if you route to different models by complexity, the batching configuration is per model, not global.
 
 **Typical follow-ups**
-- A tenant sends 100K-token prompts. What happens to everyone else's p95?
-- How do you size how many GPUs you need?
-- A customer asks for reproducible results for auditing. What do you offer them?
-- Do you prefer latency or throughput, and why does it depend on the plan?
+- **A tenant sends 100K-token prompts. What happens to everyone else's p95?** Without admission control it would dominate the batch and inflate everyone's latency. Per-tenant quotas and plan-based priority queueing bound how much of the batch one tenant can occupy, and chunked prefill keeps that one huge prompt from blocking others' decode steps while it's being processed.
+- **How do you size how many GPUs you need?** Start from KV cache memory per token, times target concurrent sequences, times average sequence length, plus model weight memory, then work backward from your latency SLO and peak QPS. Capacity planning is a memory-budget calculation before it's anything else.
+- **A customer asks for reproducible results for auditing. What do you offer them?** Full request/response logging with model version, and either batch-invariant execution or, at minimum, deterministic logging of exactly what was sent and returned — true bit-for-bit reproducibility across arbitrary batch compositions is hard to guarantee otherwise.
+- **Do you prefer latency or throughput, and why does it depend on the plan?** Premium plans buy latency — smaller batches, higher priority, sometimes dedicated capacity; lower-cost plans accept queueing in exchange for throughput efficiency. It's a pricing and SLO decision expressed in scheduler configuration, not a single global answer.
 
 > **What they're looking for:** that you reach continuous batching on your own, and that multi-tenancy leads you to fairness and cache isolation.
 
@@ -595,10 +595,10 @@ An eval runner that executes in CI against the datasets, with shared evaluators 
 Not by traces ingested. By: how many teams have a CI gate, how many incidents became regression cases, and how much the time between a failure occurring and someone seeing it dropped. A platform's metric is the behavior it changes, not the volume it processes.
 
 **Typical follow-ups**
-- A team doesn't want to adopt it. What do you do?
-- How do you stop the platform filling with metrics nobody looks at?
-- How do you handle PII in traces?
-- Build or buy? Justify it.
+- **A team doesn't want to adopt it. What do you do?** Make adoption cheap first — the thin SDK is the whole point — and keep the CI gate optional rather than mandatory at launch. The incentive to opt in should be faster debugging and dashboards they didn't have before, not a mandate from above.
+- **How do you stop the platform filling with metrics nobody looks at?** Enforce the rule that every panel needs an owner and an associated action, at review time. A panel nobody can complete "when this moves, we do X" about gets removed, not added.
+- **How do you handle PII in traces?** Keep prompt and completion content in span events rather than attributes specifically so the Collector can filter or redact it before it leaves the network boundary, and apply sampling and retention policy at that same layer rather than in each team's application code.
+- **Build or buy? Justify it.** Buy if you need observability shipped in weeks and vendor lock-in is an acceptable trade. Build, on top of the OTel standard rather than a proprietary format, if you have six-plus teams for the long term — the standard is what lets you swap the backend later either way.
 
 > **What they're looking for:** that you treat adoption as part of the design, and that you mention the OTel standard rather than a vendor.
 
@@ -654,10 +654,10 @@ Evaluate on real audio, not clean transcripts, because transcription error is pa
 And one specific to the channel: abandonment rate, which is the business metric that will decide whether the project continues.
 
 **Typical follow-ups**
-- Your p95 latency is 1.4 seconds. Where do you cut?
-- The agent misheard an ID number. How do you prevent that?
-- How do you do the handoff to a human?
-- How do you evaluate this without putting a bad system in front of real customers?
+- **Your p95 latency is 1.4 seconds. Where do you cut?** Instrument latency per stage first — ASR, reasoning, TTS — because you can't cut what you haven't isolated. The usual biggest levers are time-to-first-token from the LLM and time-to-first-audio from TTS, so make sure generation starts on partial transcripts and speech starts on the first sentence rather than waiting for full completions at either end.
+- **The agent misheard an ID number. How do you prevent that?** Explicit confirmation read-back for any critical field — numbers, names, addresses — before acting on it, plus validating the captured value against a known format (checksum, length). Never trust a single-pass transcription for anything consequential.
+- **How do you do the handoff to a human?** Pass a structured conversation summary, not just the raw transcript, so the customer doesn't have to repeat themselves. The trigger for handoff should be a conservative out-of-scope detector, not the model deciding mid-conversation that it's stuck.
+- **How do you evaluate this without putting a bad system in front of real customers?** Conversation simulation with a model playing the caller across different profiles — rushed, confused, hostile — run on real audio characteristics, before any real-traffic exposure. Then a small, monitored pilot with fast rollback, the same shadow-mode-and-gradual-rollout discipline as case 12.
 
 > **What they're looking for:** that the latency budget structures the entire answer, and that you evaluate on audio rather than clean text.
 
@@ -719,10 +719,10 @@ And in handling imbalance: 40 categories are never balanced. Macro metrics and r
 - Comparison against the human baseline, which has its own error rate and is usually worse than the organization assumes.
 
 **Typical follow-ups**
-- What's your cost per item at each cascade level?
-- A new category appears. How do you find out and what do you do?
-- The small classifier degrades over time. How do you detect it?
-- How much error are you willing to accept, and who decides that?
+- **What's your cost per item at each cascade level?** Deterministic rules cost near zero per item, the small classifier costs a small fraction of an LLM call, the LLM costs orders of magnitude more, and human review costs the most. Total cost is the weighted sum given what fraction of volume lands at each level — the exact number worth saying out loud.
+- **A new category appears. How do you find out and what do you do?** It shows up first as a cluster of items with falling confidence at the classifier level, not as a labeled error, since the system has never seen it. Input-distribution monitoring against the training distribution catches it; it gets routed to human review until enough labeled examples exist to add it to the classifier.
+- **The small classifier degrades over time. How do you detect it?** Continuous audit sampling that includes high-confidence predictions, not just what got referred — a classifier can grow confidently wrong without its referral rate changing at all. A rising confusion-matrix pattern or falling agreement with the human baseline is the earliest signal.
+- **How much error are you willing to accept, and who decides that?** It's derived from what a misclassification costs for that specific business and category, not chosen by the engineering team. That number has to come from whoever owns the business consequence, and it sets the threshold — not the model's raw accuracy.
 
 > **What they're looking for:** that you design a cascade with calibrated thresholds and use the historical dataset as an asset.
 
@@ -770,10 +770,10 @@ The prompts are tuned to the old model. A new model evaluated with old prompts u
 And the real cost of migration isn't the evaluation: it's everything calibrated around the old model — confidence thresholds, judge prompts, token budgets. A more verbose model breaks your budget even if it's cheaper per token.
 
 **Typical follow-ups**
-- The new model improves on average and gets worse on one segment. Do you migrate?
-- How do you know your eval suite reflects real traffic?
-- How long do you leave shadow mode running?
-- The provider deprecated the old model with 30 days' notice. Does that change your plan?
+- **The new model improves on average and gets worse on one segment. Do you migrate?** It depends on that segment's value concentration, not its size — a segment that's 5% of traffic but 40% of value regressing is a blocker regardless of the aggregate improvement. That number has to be asked for before deciding, not assumed.
+- **How do you know your eval suite reflects real traffic?** It's built, and periodically refreshed, from actual production traces and their real distribution, not hand-written hypothetical questions — and its segment proportions are checked against current traffic, not the proportions from whenever the suite was created.
+- **How long do you leave shadow mode running?** Until you've seen enough volume in every segment that matters, including the low-frequency-but-high-value ones, to trust the comparison. A fixed number of days is the wrong frame; volume per segment is the right one.
+- **The provider deprecated the old model with 30 days' notice. Does that change your plan?** It changes the urgency, not the steps — you still need the eval suite, segment comparison, and shadow mode, just compressed. It's also the strongest argument for treating "we don't have an eval suite yet" as the blocker to raise immediately, not something to build later.
 
 > **What they're looking for:** segment-level comparison, shadow mode, and the point that prompts aren't portable between models.
 
