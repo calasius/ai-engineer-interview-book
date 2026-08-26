@@ -52,6 +52,42 @@ Embeddings aren't limited to text, either. Image encoders and multimodal encoder
 
 ---
 
+## When semantic search wins, and when exact terms win
+
+Deciding between semantic and lexical retrieval isn't a matter of taste or of one being generally "smarter" — it's a bet with a predictable, mechanical payoff that follows directly from how each is built. A dense embedding model is trained contrastively to place *paraphrases* close together: its entire objective rewards collapsing different wordings of the same meaning into nearby points. That objective is exactly what makes it strong on some query shapes and exactly what makes it structurally blind on others, and knowing which is which — before a query fails in production — is the actual skill being tested when someone asks "when would you use semantic search."
+
+**Semantic search wins when the user's words and the document's words diverge but the meaning doesn't.** Concretely:
+
+- **Vocabulary mismatch between the searcher and the source.** A customer typing "my payment didn't go through" needs to find a document titled "Troubleshooting declined transactions" — zero words in common, same meaning. This is the single most common reason naive keyword search fails in support and knowledge-base search, and it's the case semantic search was built to solve.
+- **Domain-jargon gaps.** A user asking "why is my app crashing on startup" should retrieve an engineering doc about "unhandled exceptions during initialization" — the user doesn't know, and shouldn't need to know, the internal terminology the document was written in.
+- **Long, descriptive, or exploratory queries.** "A laptop that's good for video editing but still light enough to carry around campus" has no single exact phrase to match against; it's a bundle of intent that only a representation of *meaning* can compare against product descriptions written in entirely different words.
+- **Conceptual similarity across otherwise unrelated phrasing.** "Books like Dune" needs to retrieve science fiction with political intrigue and desert planets, not books that happen to contain the word "Dune."
+- **Reasonable cross-lingual retrieval**, when the embedding model was trained multilingually: a query in Spanish can land near a semantically equivalent English document, something no lexical index can do without a separate translation step.
+
+**Exact-term (lexical) search wins when the specific string matters more than what it means.** Concretely:
+
+- **Identifiers**: SKUs, order numbers, error codes, part numbers, ticket IDs, IP addresses — strings where "close in meaning" is meaningless and only an exact or near-exact character match is a correct answer. "ERR_429" and "ERR_430" are semantically adjacent (both are error codes, both start the same way) but are completely different, unrelated answers, and an embedding trained to reward semantic closeness has no mechanism that forces it to separate them the way an exact-match index trivially does.
+- **Rare or out-of-vocabulary terms.** A newly launched product name, an uncommon person's name, or a niche technical term is underrepresented in whatever general corpus the embedding model was trained on, so its embedding is often a poorly-calibrated, roughly-averaged point rather than a sharp, distinctive one — meaning a rare term can fail to stand out from superficially related text the way it would in an exact-match index, where rarity is exactly what makes IDF-weighted lexical scoring reward it *more*, not less.
+- **Negation and exclusion.** "Laptops without a touchscreen" and "laptops with a touchscreen" are nearly identical strings and, worse, nearly identical *embeddings* — the words "laptop" and "touchscreen" dominate the vector in both cases, and the two-letter difference that reverses the entire meaning barely moves the point in embedding space. A lexical index doesn't solve this cleanly either, but a system built to *exclude* an exact matched term based on structured logic handles it far more reliably than hoping an embedding "understood" the negation.
+- **Auditability and explainability requirements.** In legal, compliance, or any setting where a match needs to be justified to a human ("why did this document come back?"), a lexical match has a trivial, literal explanation — the term is right there, highlighted — while a semantic match's justification is a cosine similarity number nobody outside the model can meaningfully interpret.
+
+A concrete, worked illustration of the failure mode ties this back to the cosine similarity math from earlier in this section. Take the query "error code E204" against two candidate documents: Document A, "Restart the modem if you see error E204 on the display," and Document B, "This guide covers troubleshooting steps for various error codes across our device line." A dense embedding model tends to represent both documents as being *about* error codes and troubleshooting in a fairly similar general direction in the vector space — illustratively, cosine similarities might land around $0.71$ for Document A and $0.68$ for Document B against the query — while a BM25-style lexical score treats the literal, rare token "E204" as carrying enormous weight (a high inverse-document-frequency term that appears in exactly one of the two documents), scoring Document A far above Document B, not narrowly above it. The dense model isn't "wrong" in any deep sense — both documents genuinely are about the same general topic — but the query needed the *specific* code, and a retrieval system relying on semantic similarity alone offers only a thin, unreliable margin between the document that actually answers the question and one that merely resembles it topically.
+
+| Query or content shape | Favors | Why |
+|---|---|---|
+| "How do I get a refund" → doc titled "Return policy" | Semantic | No shared words, same meaning |
+| `SKU-88213-BLK` | Lexical | Exact identifier; "close" is meaningless |
+| "laptops under $500 that aren't for gaming" | Lexical / structured filter | Negation embeddings don't reliably encode |
+| "explain why my deploy keeps failing" | Semantic | Vocabulary mismatch (user vs. engineering jargon) |
+| Rare part number or newly coined product name | Lexical | Underrepresented in the embedding model's training data |
+| "books with a similar vibe to Dune" | Semantic | Conceptual similarity, not shared vocabulary |
+| Legal clause lookup requiring a human-auditable match | Lexical | Match must be literally explainable |
+| Query mixing a product name with a descriptive need | Hybrid | Needs both the exact name and the conceptual intent |
+
+That last row is the common case in practice, and it's why the hybrid search covered next isn't a compromise — a query like "wireless keyboard like the Logitech MX Keys but cheaper" needs both an exact anchor (the specific product being compared against) and a conceptual one (cheaper, similar category), and neither retrieval mode alone reliably serves it.
+
+---
+
 ## Vector databases and ANN indexes
 
 Once you have embeddings, the naive way to search is to compare the query vector against every vector in the corpus and keep the closest ones — exact nearest-neighbor search. That's correct and simple, and it's also the first thing you have to abandon once the corpus passes a few hundred thousand vectors, because comparing against everything doesn't scale to production latency budgets. Vector databases exist to answer the same question approximately, thousands of times faster, by building an index that lets you avoid looking at most of the data.
@@ -216,7 +252,7 @@ A query asking "what was the year-over-year increase" embeds closest to chunk B 
 
 ## Hybrid search: combining lexical and semantic
 
-Pure semantic search has a specific, predictable blind spot: it's bad at exact matches. Product SKUs, error codes, part numbers, rare proper nouns, and negation ("without dairy," "excluding 2023") are all cases where two pieces of text can be embedded close together despite one containing exactly the token the user needed and the other not containing it at all — the embedding model was trained to capture meaning, not to preserve exact tokens. Classic lexical retrieval, typified by **BM25**, is exactly the opposite: excellent at exact term matches, indifferent to synonyms and paraphrase.
+The previous section laid out why semantic and lexical retrieval fail on opposite, predictable query shapes — semantic search blind to exact identifiers and negation, lexical search blind to paraphrase and vocabulary mismatch. **Hybrid search** exists because most real query distributions contain both shapes, often within the same session and sometimes within the same query, so picking one mode as "the" retrieval strategy means accepting a fixed, known category of misses. Classic lexical retrieval is typified by **BM25**: excellent at exact term matches, indifferent to synonyms and paraphrase.
 
 BM25 scores a document $D$ against a query $Q$ by summing, over each query term $q_i$, how much that term's frequency in this specific document is worth, adjusted for how rare the term is overall and how long the document is:
 
