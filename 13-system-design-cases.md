@@ -1,10 +1,12 @@
-# 13 — System design: twelve cases
+# 13 — System design: fifteen cases
 
 ---
 
 ## How to read this chapter
 
-Don't memorize the architectures. Notice the pattern that repeats across all twelve cases, because it's the same one and it transfers to whatever case you get.
+Don't memorize the architectures. Notice the pattern that repeats across all fifteen cases, because it's the same one and it transfers to whatever case you get.
+
+Cases 1, 13, 14, and 15 are all variations on RAG, because it's what shows up most in these interviews: the standard case (1), the multi-hop case (13), the multimodal case (14), and the discriminator case that tests whether you'd propose RAG where it doesn't belong at all (15).
 
 **The pattern:** first you ask (scale, latency, what happens on failure, who uses this), then you draw the happy path, then you attack where it breaks, and only at the end do you talk about evaluation, cost, and security. Candidates who skip the first step and start drawing lose half the value of the question, because the interviewer wants to see how you think under incomplete information, not whether you know an architecture.
 
@@ -776,6 +778,208 @@ And the real cost of migration isn't the evaluation: it's everything calibrated 
 - **The provider deprecated the old model with 30 days' notice. Does that change your plan?** It changes the urgency, not the steps — you still need the eval suite, segment comparison, and shadow mode, just compressed. It's also the strongest argument for treating "we don't have an eval suite yet" as the blocker to raise immediately, not something to build later.
 
 > **What they're looking for:** segment-level comparison, shadow mode, and the point that prompts aren't portable between models.
+
+---
+
+## Case 13 — Multi-hop question answering over a document corpus
+
+> *A question requires combining facts from two or more different documents before it can be answered — "What's the total revenue of the three companies our CEO mentioned in the last board meeting?" Design retrieval for this.*
+
+> **In plain terms:** single-hop RAG is looking up one entry in an encyclopedia. Multi-hop is following a citation trail — the answer names something you then have to look up separately, maybe more than once, before you have every piece.
+
+**What to clarify before drawing anything**
+- How many hops typically? Two is common in production; unbounded chains are a much harder, different problem, closer to case 3.
+- Is the hop structure known in advance — a fixed schema like "person → company → revenue" — or does it have to be discovered from the question itself?
+- Can a hop fail independently? Should the system say "I found the company but not its revenue," or must it retry or abstain entirely?
+- Latency budget: each hop is a retrieval round, often with a small generation step in between, so hops multiply latency rather than add to it.
+
+**Architecture**
+
+```mermaid
+flowchart TD
+    A["Multi-hop question"] --> B{"Hop structure<br/>known upfront?"}
+    B -- "yes" --> C["Decompose into<br/>ordered sub-questions"]
+    B -- "no" --> D["Agentic loop:<br/>retrieve, read, decide next query"]
+    C --> E["Hop 1: retrieve + extract entity/fact"]
+    E --> F["Substitute result into<br/>Hop 2 query"]
+    F --> G["Hop 2: retrieve + extract"]
+    D --> G
+    G --> H{"Enough evidence<br/>to answer?"}
+    H -- "no" --> D
+    H -- "yes" --> I["Synthesize answer<br/>with per-hop citations"]
+```
+
+Two strategies, and the choice between them is the answer. Upfront decomposition: one LLM call splits the question into an ordered list of sub-questions before any retrieval happens, with later sub-questions containing a placeholder for what an earlier one will produce. Iterative, agentic retrieval: the system alternates retrieve and reason steps, issuing a query, reading what comes back, and deciding whether it has enough to answer or needs another round — informed by what the previous hop actually found, not by a plan written blind.
+
+Answer synthesis has to cite per hop, not just aggregate every retrieved document into one context blob — otherwise nobody, including you, can tell which hop's evidence supports which part of the final claim.
+
+**The mechanics**
+- Upfront decomposition, concretely: the planner call returns something like `["Q1: which company did the CEO mention?", "Q2: what is the revenue of {Q1_answer}?"]`. Q1 runs first; its extracted answer is substituted into Q2's placeholder before Q2 is retrieved. Cheap and deterministic, but wrong if the plan itself was wrong before you'd read anything.
+- Iterative retrieval, concretely (the ReAct/IRCoT pattern): the LLM issues a query, gets results, and explicitly decides — in the same loop — whether to answer now or issue another query built from what it just read. It stops on a step budget or a confidence signal, not on a fixed number of hops decided in advance.
+- Per-hop citation: each intermediate fact extracted between hops carries its own source document reference, and the final answer's citation list is the union of every hop's sources — not a single retrieval pass over the concatenated question.
+
+**The decisions that define the answer**
+- Prefer iterative retrieval over upfront decomposition whenever the hop structure isn't knowable from the question's wording alone — you usually can't phrase hop 2 correctly until hop 1 has actually resolved an entity.
+- Cap the number of hops explicitly. An open-ended chain that "keeps going" is the same loop risk as the subagent budget in case 3.
+- A failed hop must be visible in the final answer — a partial answer plus what's missing — never silently dropped in favor of a confident-sounding non-answer.
+
+**Failure modes and mitigations**
+- Error propagation: hop 1 resolves the wrong entity (an ambiguous reference), and every later hop compounds the mistake into an answer that's confident and about the wrong thing entirely. Mitigation: surface hop 1's entity resolution and its confidence, don't just chain silently.
+- Premature stopping: the loop decides it has enough evidence after hop 1 when the question genuinely needed hop 2. Mitigation: the stopping check should test against what the *original* question asked for, not just whether the last retrieval returned something.
+- A hop-2 query built from a noisily-extracted entity ("Acme Corp." vs. "Acme Corp" in the index) fails to match. Mitigation: normalize extracted entities before using them as the next query.
+- Latency compounding: three sequential hops can cost three times a single-hop retrieval-and-rerank budget. Mitigation: cache resolved entities so a repeated first hop across similar questions doesn't re-pay the full retrieval cost.
+
+**Evaluation**
+
+Per-hop accuracy, not only final-answer accuracy — you need to know which hop broke, the same way case 1 separates retrieval from generation. Datasets built in the style of HotpotQA or 2WikiMultihopQA annotate supporting facts per hop precisely for this reason, and building your own eval set the same way pays off.
+
+Plus: final answer correctness, supporting-fact precision and recall (did the citations cover the entities actually needed, not just semantically similar ones), and the real chain-length distribution in production traffic — a system built assuming two hops that actually sees three-hop questions half the time has a coverage problem, not a bug.
+
+**Cost and latency**
+
+Each hop is a full retrieval-plus-rerank round trip, so cap hops explicitly and cache intermediate entity resolutions — a question that resolves "our CEO's most recently mentioned company" once shouldn't pay that cost again for every subsequent question depending on the same fact.
+
+**What I leave out of v1**
+
+Unbounded, open-ended hop chains — that's research-agent territory, closer to case 3. And a full agentic retrieval loop when the domain only has two or three known relation types: a fixed two-hop template is cheaper and easier to test if that covers most of production traffic.
+
+**Typical follow-ups**
+- **How do you know which hop failed?** Instrument recall@k separately per hop and log the entity extracted between hops. A wrong final answer with a correct hop-1 retrieval and an empty hop-2 retrieval tells you exactly where to look.
+- **The question actually needs three hops but your system assumes two. What breaks?** A fixed-depth decomposition either truncates early with a wrong answer or simply can't represent the third hop. Iterative retrieval generalizes better here, because it keeps going until its own stopping criterion is met rather than a hardcoded depth.
+- **How do you stop it from hopping forever?** A hard cap on hops and steps enforced in the harness — the same discipline as the subagent budget in case 3.
+- **How is this different from just giving the model a bigger context window with everything in it?** Long-context stuffing doesn't solve the addressing problem — you still need to know which two documents out of two million are relevant before you can put them in context. Multi-hop retrieval is what finds them when nothing in either document alone states the connection between them.
+
+> **What they're looking for:** that you recognize single-shot retrieval can't answer a question whose relevant documents share no semantic neighborhood, and that you reach for iterative retrieval instead of just raising top-k.
+
+---
+
+## Case 14 — Multimodal RAG over documents with images and diagrams
+
+> *Our documents — manuals, engineering specs, medical reports — contain diagrams, charts, and photos that carry meaning the surrounding text doesn't capture. Design retrieval that accounts for that.*
+
+> **In plain terms:** a wiring diagram or an X-ray isn't a caption. The information is in the picture, and a system that only reads the words next to it is blind to exactly the content someone is most likely asking about.
+
+**What to clarify before drawing anything**
+- What kind of images: photos, charts and graphs, diagrams, scanned handwriting, screenshots? Each has a different best processing route.
+- Does the answer need to show the image back to the user, or only reason about its content?
+- Are questions about the image itself ("what does this symbol mean") or about data depicted in it ("what was Q3 revenue," read off a bar chart)?
+- Do images repeat across documents — the same wiring diagram reused in ten manuals? That decides whether you can dedupe and cache image processing.
+
+**Architecture**
+
+```mermaid
+flowchart LR
+    A["Page with text + figures"] --> B["Layout-aware parser:<br/>split text vs. figure blocks"]
+    B --> C["Text blocks:<br/>normal chunk + embed"]
+    B --> D["Figure blocks"]
+    D --> E["VLM caption<br/>(structured description)"]
+    D --> F["Multimodal embedding<br/>(image vector)"]
+    C --> G["Hybrid index"]
+    E --> G
+    F --> G
+    Q["User question"] --> G
+    G --> H{"Needs precise<br/>pixel-level reading?"}
+    H -- "yes" --> I["Pass original image<br/>to a vision-capable model"]
+    H -- "no" --> J["Answer from<br/>caption + text context"]
+```
+
+Two complementary indexing paths, usually combined. First: caption each image at ingestion with a vision-language model into a rich text description, and index that description like any other chunk — this is the higher-precision route for structured content like charts and diagrams, because natural-language questions match natural-language descriptions far better than they match raw pixel embeddings. Second: embed images directly with a multimodal encoder into the same or a parallel index, which matters most for photo-like content a caption can't fully capture.
+
+At generation time, a question requiring precise reading — an exact value off a chart, a label in a diagram — gets the original image passed to a vision-capable model, not just its cached caption, because the caption is itself a lossy summary made once and can be the thing that's wrong.
+
+**The mechanics**
+- Layout-aware extraction: a document parser (a layout model or a PDF structure parser) separates a page into blocks — this paragraph, this figure, this table — and keeps each figure linked to its caption and surrounding paragraph as metadata, preserving exactly the figure-text relationship a naive page-to-plain-text conversion destroys.
+- VLM captioning at ingestion: each image block goes once to a vision-language model with a prompt asking for a structured description — image type, what it depicts, and any labeled values if it's a chart. This runs at indexing time, paid once, instead of per query.
+- Multimodal embeddings: a CLIP-family model maps images and short text queries into the same vector space, so "diagram of the cooling system" can match an image directly without going through a caption — the fallback path for photos where a caption would lose the visual detail that actually matters.
+- Grounded reading at generation time: for a numeric or exact-value question, the original image — not the cached caption — is passed to a vision-capable model, since the caption was a lossy summary generated once and may itself be wrong.
+
+**The decisions that define the answer**
+- Caption-and-index beats pure image-embedding search for structured content — a bar chart, a wiring diagram — because natural-language questions match natural-language captions far better than cross-modal similarity. Reserve direct multimodal embedding for photo-like content a caption can't fully capture.
+- Never answer a numeric or precise question from a cached caption alone. Re-read the original image with a vision-capable model at generation time, since the caption is itself a lossy summary and can be wrong.
+- Keep each figure linked to its caption and surrounding text as one retrievable unit, the same parent-child pattern as case 1, so retrieving the image also brings the explanatory text.
+
+**Failure modes and mitigations**
+- The captioning step hallucinates a label or value on a chart at ingestion time, and every future question against that document silently inherits the error. Mitigation: sample-audit captions against the source image the way OCR is audited in case 5, and never trust a cached caption for a quantitative answer.
+- A diagram referenced by "see figure 3 below" gets separated from its image during chunking; the text retrieves fine but the figure never does. Mitigation: layout-aware extraction that preserves the figure-caption-paragraph unit as one piece.
+- Scanned, low-resolution images where captioning is unreliable. Mitigation: the same image-quality gate as case 5's OCR check, routing low-confidence cases to human review instead of a silent guess.
+- Cost blowup: sending full-resolution images to a vision-capable model at generation time for every retrieved figure is far more expensive than text-only generation. Mitigation: gate that step behind a signal that the question actually needs pixel-level reading, and answer from the caption otherwise.
+
+**Evaluation**
+
+Image-question accuracy needs its own labeled set — questions specifically about diagram or chart content — since a generic plain-text RAG eval set never exercises this path at all. Plus caption faithfulness against the source image, audited the same way text faithfulness is audited against retrieved documents, and retrieval recall computed specifically for image-bearing chunks, since a text-embedding-only baseline systematically under-retrieves figures that have thin surrounding text.
+
+**Cost and latency**
+
+Caption generation is a one-time ingestion cost amortized over every future query. The recurring cost driver is sending original images to a vision model at generation time — gate it behind a detector for "this needs pixel-level reading" (a chart or diagram plus a numeric or label-reading question), not behind every retrieval.
+
+**What I leave out of v1**
+
+OCR- and handwriting-heavy scanned archives, which is a separate pipeline closer to case 5. Video. And full open-ended visual question answering over arbitrary photos, when the corpus is mostly charts and diagrams — that's a different failure profile than what production traffic will actually ask about.
+
+**Typical follow-ups**
+- **How do you retrieve an image the caption failed to describe well?** That's exactly why the parallel multimodal-embedding path matters: even a thin or bad caption doesn't block retrieval if the image's direct embedding still matches the query semantically.
+- **A chart shows a value your caption got wrong. How do you catch it?** Never trust the cached caption for a numeric answer — re-read the original image with a vision-capable model before stating a specific number, and audit a sample of captions offline against the source image.
+- **How is this different from OCR?** OCR extracts text that's already text-shaped — printed characters. This is about content that's inherently visual, a chart's shape or a diagram's wiring, where there's no text to extract, only something to describe or read visually. The two pipelines typically run side by side on the same document.
+- **Do you embed images or caption them?** Caption for anything with structured, describable content, since natural-language questions match natural-language captions far better. Add direct multimodal embedding as a second path specifically for photo-like content a caption can't fully capture.
+
+> **What they're looking for:** that you don't just OCR everything and call it done — that image content gets its own extraction and retrieval path, and that you know when a caption is enough versus when you have to go back to the pixels.
+
+---
+
+## Case 15 — "This looks like RAG, but it isn't"
+
+> *A candidate proposes RAG for everything that involves "answering questions from data." This case is about the tell that says the interviewer wants something else.*
+
+> **In plain terms:** not every "answer my question using our data" problem is a search problem. Sometimes the right tool is a database lookup, a live API call, a recommender system, or nothing more than the whole corpus dropped in context — and reaching for RAG anyway is itself a sign of weak judgment, not a safe default.
+
+**The five tells**
+
+1. **"What's the status of my order #4471?"** Looks like a question over data. The answer is one row in a transactional database that changes by the second. RAG's value is finding one relevant needle in a large, mostly-static corpus by semantic similarity — there's no semantic search here, there's an exact lookup by ID. *The tell:* a unique structured identifier and one correct current answer, not a fuzzy match against unstructured text. *Right architecture:* a tool call to the order system's API, as in case 2 — never an index.
+2. **"What's the current price of AAPL?" / "Today's weather in Boston?"** Looks like retrieval, but the fact changes faster than any index can be refreshed economically. Building a vector index over data you'd have to re-embed every few seconds is solving a freshness problem with the wrong tool. *The tell:* the answer's shelf life is shorter than your reindexing cycle. *Right architecture:* a real-time API call, no index at all.
+3. **"Recommend a product similar to this one."** Superficially a nearest-neighbor search, and it is one, but the actual objective isn't textual similarity — it's "what will this specific user buy," which needs collaborative signal (what similar users bought) as much as content similarity. *The tell:* the request is really a personalization and ranking problem with a business metric — conversion, click-through — as ground truth, not a groundedness problem. *Right architecture:* a recommender system, which may use embeddings as one input feature but is evaluated and trained very differently from a RAG pipeline.
+4. **"Answer questions about these 12 internal policy documents."** A small, static, well-defined corpus that fits comfortably in a single context window. Building chunking, embeddings, an index, and a reranker for a corpus this size solves a scale problem that doesn't exist yet — most of RAG's machinery exists specifically to handle a corpus too large to fit in context, and if it fits, you've added failure modes (chunking losing structure, retrieval missing something) for no benefit. *The tell:* total corpus size comfortably under the model's practical context budget, and the corpus barely changes. *Right architecture:* long-context stuffing with prompt caching to keep the recurring cost down — no retrieval pipeline at all.
+5. **"Remember what I told you three sessions ago about my project."** Structurally this is retrieval over a conversation history, but treating it like document RAG — chunk transcripts, embed, semantic search — misses what's different about it: recency matters as much as similarity, facts get updated or contradicted over time and the newer statement should generally win, and what's worth keeping isn't what's semantically close, it's what was stated as durable ("I prefer Python") versus transient ("my flight is delayed today"). *The tell:* the source is the user's own evolving state, not a static external corpus. *Right architecture:* a structured memory system — extracted facts with recency and update logic, per chapter 6 — not a plain RAG index over raw transcripts.
+
+**Architecture — the decision tree**
+
+```mermaid
+flowchart TD
+    A["Answer questions from data"] --> B{"Exact ID, or a fact<br/>that changes faster than<br/>you can reindex?"}
+    B -- "yes" --> C["Tool call to the<br/>system of record / live API"]
+    B -- "no" --> D{"Whole corpus fits<br/>in context and<br/>rarely changes?"}
+    D -- "yes" --> E["Long-context stuffing<br/>+ prompt caching"]
+    D -- "no" --> F{"Objective is personalization<br/>or ranking, not grounding<br/>in a source document?"}
+    F -- "yes" --> G["Recommender system<br/>(collaborative + content signals)"]
+    F -- "no" --> H{"Source is the user's<br/>own evolving state?"}
+    H -- "yes" --> I["Structured memory<br/>(facts, recency, updates)"]
+    H -- "no" --> J["RAG"]
+```
+
+**The mechanics**
+- Tool call instead of index: the "retrieval" step is a function call with a typed argument (an order ID, a ticker symbol) against a live system, returning a current, exact value — there's no embedding, no similarity score, and no staleness window to reason about.
+- Long-context stuffing instead of a pipeline: the entire corpus is placed in the prompt directly, with prompt caching (case 6's chapter, and the appendix numbers) covering the repeated-prefix cost across queries, so the recurring expense is close to a single forward pass over the new question, not the whole document again.
+- Recommender instead of retriever: item and user embeddings are one input among several — collaborative-filtering signal from other users' behavior is combined with content similarity, and the system is optimized against a business metric (conversion, CTR) rather than against faithfulness or recall@k.
+- Structured memory instead of transcript search: facts are extracted from the conversation as discrete, typed statements with a timestamp; a new statement that contradicts an old one updates or supersedes it rather than sitting alongside it as an equally-weighted retrieval candidate.
+
+**Failure modes and mitigations**
+
+Applying RAG where it doesn't belong doesn't fail loudly — it fails as a system that technically works and is worse than the simple thing on every axis: an indexed order-status lookup that's slower and staler than an API call; a chunked-and-embedded 12-document handbook that occasionally misses a clause a full read would never have missed; a memory system that "retrieves" an outdated preference because it was never told the new statement should replace the old one, not join it.
+
+**Evaluation**
+
+The giveaway usually shows up in the metrics before anyone questions the architecture: recall@k that's mediocre and stays mediocre no matter how retrieval is tuned, because there was never a meaningfully "relevant document" to rank in the first place — the correct answer was a live value or a personalization decision, not a passage to find.
+
+**The rule that generalizes**
+
+Ask what makes the answer correct. If it's "this exact current value from that system," you need a tool call. If it's "everything, and there isn't much of it," you need context, not retrieval. If it's "what this user specifically wants," you need a recommender. If it's "what the user told you, updated over time," you need structured memory. RAG is the answer only when the corpus is large, mostly static, and the right passage genuinely has to be found among many similar-looking ones.
+
+**Typical follow-ups**
+- **A candidate builds a vector index over the order-status database anyway. What goes wrong in production?** It's stale the moment an order updates between reindexing cycles, and it answers with the semantically closest order rather than the exact one requested if the ID isn't an exact-match field in the index — both strictly worse than a direct database read.
+- **Someone insists on RAG for the 12-document handbook "in case it grows later."** Design for the scale you have; add a retrieval layer when the corpus outgrows the context budget, not before — YAGNI applies to retrieval infrastructure the same as anywhere else, and premature indexing adds real failure modes (chunking, missed passages) for a problem you don't have yet.
+- **How do you tell a recommendation problem from a retrieval problem in an interview?** Ask what "correct" means for the answer. If correctness is measured by faithfulness to a source document, it's retrieval. If it's measured by whether the user acts on it (clicks, buys), it's ranking and personalization — a different evaluation discipline entirely.
+- **The conversation-memory case still needs semantic search over old messages sometimes. Doesn't that make it RAG after all?** It can use retrieval as one component, but the system still needs the recency and contradiction-resolution logic RAG doesn't have — it's a memory system that borrows a retrieval technique, not a RAG system with a chat-shaped corpus.
+
+> **What they're looking for:** that you don't reach for RAG by reflex — that you can name the actual property (freshness, structure, personalization objective, evolving state) that rules it out, and propose the simpler, more appropriate architecture instead.
 
 ---
 

@@ -2,7 +2,7 @@
 
 **Production agents, RAG, evals, observability, serving, and security — questions, answers, and the reasoning behind them.**
 
-A preparation guide for senior AI engineering roles. Around 125 questions with answers written at the level expected of someone who has shipped these systems, twelve full system design cases, a monitoring and evaluation playbook for ten use case archetypes, and a stack and deployment reference.
+A preparation guide for senior AI engineering roles. Around 125 questions with answers written at the level expected of someone who has shipped these systems, fifteen full system design cases, a monitoring and evaluation playbook for ten use case archetypes, and a stack and deployment reference.
 
 ---
 
@@ -23,7 +23,7 @@ A preparation guide for senior AI engineering roles. Around 125 questions with a
 | 10 | [Serving, latency, and cost](10-serving.md) | Continuous batching, PagedAttention, chunked prefill, budgets |
 | 11 | [Fine-tuning and adaptation](11-finetuning.md) | RAG vs fine-tuning, LoRA/QLoRA, datasets, distillation |
 | 12 | [Security and guardrails](12-security.md) | Prompt injection, the lethal trifecta, excessive agency |
-| 13 | [System design: twelve cases](13-system-design-cases.md) | Full worked cases with follow-up questions |
+| 13 | [System design: fifteen cases](13-system-design-cases.md) | Full worked cases with follow-up questions |
 | 14 | [Behavioral](14-behavioral.md) | The stories that land in AI roles |
 | 15 | [Monitoring and evaluation by use case](15-monitoring-by-use-case.md) | What to put on the dashboard, per archetype |
 | 16 | [Stack, cloud services, and deployment](16-stack-and-deployment.md) | Layer-by-layer options, cloud equivalents, rollout |
