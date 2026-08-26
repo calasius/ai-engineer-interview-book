@@ -18,6 +18,28 @@ None of these replace the previous one. A production system built today typicall
 
 The foundation under every semantic layer is the **embedding**: a function that maps a piece of text (or an image, or audio) to a point in a high-dimensional vector space, trained so that texts with similar meaning land close together and unrelated texts land far apart. Distance in that space — usually cosine similarity or dot product — becomes a proxy for semantic similarity, which is what lets you ask "find me things like this" instead of "find me things containing these words."
 
+```mermaid
+flowchart LR
+    subgraph Offline["Offline, once per document"]
+        D["Document text"] --> EncD["Encoder model"] --> VD["Document vector<br/>(e.g. 768 numbers)"]
+        VD --> IDX[("Vector index")]
+    end
+    subgraph Online["Online, per query"]
+        Q["Query text"] --> EncQ["Same encoder model"] --> VQ["Query vector"]
+        VQ --> CMP["Compare against<br/>every stored vector"]
+        IDX --> CMP
+        CMP --> R["Ranked results<br/>by similarity"]
+    end
+```
+
+**Cosine similarity**, the most common way to compare two embeddings $\vec{a}$ and $\vec{b}$, is the cosine of the angle between them — it measures whether they point in the same direction, ignoring how long each vector is:
+
+$$
+\text{cosine}(\vec{a}, \vec{b}) = \frac{\vec{a} \cdot \vec{b}}{\lVert \vec{a} \rVert \, \lVert \vec{b} \rVert} = \frac{\sum_{i=1}^{n} a_i b_i}{\sqrt{\sum_{i=1}^{n} a_i^2} \sqrt{\sum_{i=1}^{n} b_i^2}}
+$$
+
+The numerator is the dot product (multiply matching positions, sum them); the denominator normalizes by each vector's length, so the result always falls between $-1$ (opposite meaning) and $1$ (identical direction, i.e. same meaning), with $0$ meaning unrelated. A tiny worked example with 3-dimensional toy vectors — real embeddings run to hundreds or thousands of dimensions, but the arithmetic is identical: say $\vec{a} = (1, 2, 0)$ for "the cat sat on the mat" and $\vec{b} = (1, 3, 0)$ for "a cat sits on a rug." The dot product is $(1)(1) + (2)(3) + (0)(0) = 7$. The lengths are $\lVert \vec{a} \rVert = \sqrt{1^2+2^2+0^2} = \sqrt{5} \approx 2.236$ and $\lVert \vec{b} \rVert = \sqrt{1^2+3^2+0^2} = \sqrt{10} \approx 3.162$. So the cosine similarity is $7 / (2.236 \times 3.162) \approx 7 / 7.07 \approx 0.99$ — very close to 1, correctly reflecting that the two sentences mean almost the same thing despite sharing only some of the same words. A third, unrelated vector like $\vec{c} = (0, 0, 5)$ for "the stock market fell today" would score close to $0$ against either sentence, since it points in a completely different direction in the space. This is exactly the computation a vector index runs, at scale, against every stored vector — the entire engineering problem in the next section is how to avoid running it against *all* of them.
+
 Retrieval embedding models are almost always **bi-encoders**: the query and each document are encoded independently, entirely separately, into fixed-size vectors, and similarity is computed afterward with a cheap vector operation. That independence is what makes them usable at scale — you encode your whole corpus once, offline, and at query time you only encode the query and compare it against precomputed vectors. The alternative architecture, a **cross-encoder**, feeds the query and a candidate document into the model together so the model can attend across both, which produces much better relevance judgments but costs one full forward pass per candidate — too slow to run against millions of documents, but exactly right for a smaller shortlist. That split — cheap bi-encoder for the first pass, expensive cross-encoder for a second pass over a shortlist — is the shape of nearly every real search pipeline, and it reappears below as reranking.
 
 Embedding models are trained with a **contrastive objective**: pull embeddings of texts that are semantically equivalent or relevant to each other close together, and push unrelated texts apart, over huge numbers of positive and negative pairs. This has a consequence people underestimate operationally: the resulting vector space is specific to the model that produced it. Two different embedding models don't share a coordinate system, so you cannot compare a vector from one model against a vector from another, and swapping your embedding model is a full reindex of the entire corpus, not a config change. This is a distinct thing from the token embeddings inside the language model that eventually reads your search results — those exist only to let the model predict the next token in its own vocabulary and have nothing to do with the retrieval embedding space.
@@ -38,11 +60,88 @@ Three index families come up constantly in practice, and each makes a different 
 
 **HNSW** (hierarchical navigable small-world graphs) builds a multi-layer graph where the top layers are sparse and let you take long jumps across the space, and lower layers are dense and let you refine locally — search starts at the top and greedily descends, hopping toward whichever neighbor looks closer to the query, until it settles at the bottom layer. It gives excellent recall and latency but is memory-hungry, because it keeps the graph and (usually) the full vectors in RAM. Its key tuning knobs are `M` (connections per node — higher means better recall at the cost of memory), `efConstruction` (how thorough the search is while building the graph — higher means a better graph but slower builds), and `efSearch` (how thorough the search is at query time — the one knob you can turn live, without rebuilding, to trade recall against latency).
 
-**IVF+PQ** takes a different approach aimed at scale rather than raw speed. Inverted-file indexing (IVF) partitions the vector space into clusters with k-means and, at query time, only searches the `nprobe` clusters closest to the query — most of the corpus is never touched. Product quantization (PQ) then compresses each vector by splitting it into sub-vectors, quantizing each sub-vector against a small codebook, and storing compact codes instead of full floating-point vectors, cutting memory dramatically at the cost of some precision. IVF+PQ is what lets a single machine hold billions of vectors, at the price of lower recall than HNSW for the same latency.
+```mermaid
+flowchart TD
+    subgraph L2["Layer 2 (sparse — long jumps)"]
+        A2((A)) --- B2((D))
+    end
+    subgraph L1["Layer 1 (medium density)"]
+        A1((A)) --- C1((C))
+        C1 --- B1((D))
+        C1 --- E1((F))
+    end
+    subgraph L0["Layer 0 (dense — every point, local refinement)"]
+        A0((A)) --- G0((B))
+        G0 --- C0((C))
+        C0 --- H0((E))
+        H0 --- B0((D))
+        C0 --- I0((F))
+        I0 --- B0
+    end
+    Q["Query vector enters here"] -.-> A2
+    A2 -. "descend" .-> A1
+    A1 -. "descend" .-> A0
+    A0 -. "greedy hop toward query" .-> G0
+    G0 -.-> C0
+    C0 -.-> H0
+    H0 -.-> B0
+    B0 -.-> Result["Closest node found"]
+```
+
+The intuition worth being able to say out loud: it's a highway system. Layer 2 is the interstate — few on-ramps, but each hop covers a lot of ground. Layer 0 is neighborhood streets — every address exists there, but you only want to drive on them once you're already close to your destination. A search that started at street level would need far more hops to cross the same distance; starting at the highway and descending is what makes HNSW's search cost scale roughly with $\log N$ rather than with $N$, the same logarithmic behavior that makes any hierarchical structure — a binary search tree, a skip list — fast over large $N$.
+
+**IVF+PQ** takes a different approach aimed at scale rather than raw speed. Inverted-file indexing (IVF) partitions the vector space into clusters with k-means and, at query time, only searches the `nprobe` clusters closest to the query — most of the corpus is never touched. Product quantization (PQ) then compresses each vector by splitting it into sub-vectors, quantizing each sub-vector against a small codebook, and storing compact codes instead of full floating-point vectors, cutting memory dramatically at the cost of some precision.
+
+```mermaid
+flowchart LR
+    subgraph Step1["1. IVF: partition the space"]
+        direction LR
+        V["All vectors"] --> KM["k-means clustering<br/>into nlist cells"]
+        KM --> P1(("Cell 1"))
+        KM --> P2(("Cell 2"))
+        KM --> P3(("Cell 3"))
+        KM --> Pdots(("..."))
+    end
+    Query["Query vector"] --> Nearest["Find nprobe<br/>nearest cells"]
+    Nearest --> P2
+    Nearest --> P3
+    subgraph Step2["2. PQ: compress vectors inside the visited cells"]
+        direction LR
+        FullVec["Full vector<br/>768 floats (3072 bytes)"] --> Split["Split into m<br/>sub-vectors"]
+        Split --> Code["Look up nearest<br/>codebook centroid<br/>per sub-vector"]
+        Code --> Compressed["Compact code<br/>e.g. 96 bytes"]
+    end
+    P2 --> Compressed
+    P3 --> Compressed
+```
+
+The compression math behind PQ is worth being able to derive, not just cite, because "cutting memory dramatically" means something specific and computable. Say each vector has $d = 768$ dimensions stored as 32-bit floats: the uncompressed size is $768 \times 4 = 3{,}072$ bytes per vector. PQ splits each vector into $m$ sub-vectors (a common choice is $m = 96$, so each sub-vector covers $768/96 = 8$ dimensions) and replaces each sub-vector with the ID of its nearest codebook centroid, using $b$ bits per code (commonly $b = 8$, i.e. a codebook of $2^8 = 256$ centroids per sub-vector). The compressed size per vector is:
+
+$$
+\text{compressed bytes} = \frac{m \times b}{8} = \frac{96 \times 8}{8} = 96 \text{ bytes}
+$$
+
+That's a compression ratio of $3{,}072 / 96 = 32\times$ — a corpus that needed 3TB of RAM to hold uncompressed now fits in roughly 96GB, which is the concrete reason IVF+PQ is what lets a single machine hold billions of vectors, at the price of lower recall than HNSW for the same latency, since reconstructing an approximate vector from centroid codes necessarily loses information the exact float values carried.
 
 **DiskANN** targets the case where the index simply doesn't fit in RAM and you don't want to pay for a cluster big enough to hold it. It's a graph-based structure like HNSW but engineered to live mostly on disk, trading some latency for a much smaller memory footprint, and it's the reason billion-scale, high-recall vector search is achievable on modest hardware.
 
-Two operational problems sit underneath all three and are what separate people who've read about vector databases from people who've run one in production. The first is **metadata filtering**: as soon as a query also has to satisfy a hard condition (this tenant, this product category, this date range), the graph-traversal assumption behind ANN recall guarantees breaks, because post-filtering top-k results can leave you with too few after discarding non-matches, and pre-filtering can leave the traversal unable to reach the matching subgraph at all. The practical fixes are partitioning by the filter when it's low-cardinality (per-tenant indexes, for instance, which also give you isolation as a side benefit), filtering during traversal when the engine supports it natively, or deliberately over-retrieving and filtering after while accepting the extra cost. The second is **updates and deletes**: HNSW graphs don't support cheap real deletion, so deleted vectors are typically tombstoned — marked but left in place, still consuming memory and still degrading traversal quality as churn accumulates — which is why production systems commonly run a large, mostly-static base index alongside a small, frequently-rebuilt delta index for recent changes, merging periodically. It's the same pattern log-structured merge trees have used for decades, applied to vectors instead of key-value pairs.
+Two operational problems sit underneath all three and are what separate people who've read about vector databases from people who've run one in production. The first is **metadata filtering**: as soon as a query also has to satisfy a hard condition (this tenant, this product category, this date range), the graph-traversal assumption behind ANN recall guarantees breaks.
+
+```mermaid
+flowchart TB
+    subgraph PostFilter["Post-filtering — retrieve then discard"]
+        direction TB
+        A1["ANN search returns<br/>top 10 nearest vectors"] --> B1["Apply filter:<br/>tenant = 'acme'"]
+        B1 --> C1["Only 1 of 10 matches<br/>→ starved result set"]
+    end
+    subgraph PreFilter["Pre-filtering — restrict then search"]
+        direction TB
+        A2["Restrict graph to vectors<br/>where tenant = 'acme'"] --> B2["Try to traverse HNSW<br/>within that subset"]
+        B2 --> C2["Matching subgraph may be<br/>disconnected → search stalls,<br/>never reaches the good nodes"]
+    end
+```
+
+Post-filtering top-k results can leave you with too few after discarding non-matches, as shown on the left — you asked for 10 and a selective filter leaves you with 1. Pre-filtering, on the right, can leave the traversal unable to reach the matching subgraph at all, because HNSW's greedy search relies on a connected path through the *whole* graph, and restricting to a filtered subset can sever that path even when matching points genuinely exist. The practical fixes are partitioning by the filter when it's low-cardinality (per-tenant indexes, for instance, which also give you isolation as a side benefit), filtering during traversal when the engine supports it natively (visiting the full graph but skipping non-matching candidates without breaking the path — the same idea Weaviate's ACORN and Qdrant's filterable HNSW apply, described in more detail below), or deliberately over-retrieving and filtering after while accepting the extra cost. The second problem is **updates and deletes**: HNSW graphs don't support cheap real deletion, so deleted vectors are typically tombstoned — marked but left in place, still consuming memory and still degrading traversal quality as churn accumulates — which is why production systems commonly run a large, mostly-static base index alongside a small, frequently-rebuilt delta index for recent changes, merging periodically. It's the same pattern log-structured merge trees have used for decades, applied to vectors instead of key-value pairs.
 
 ---
 
@@ -94,13 +193,69 @@ Every section above assumes documents already exist as retrievable units, but al
 
 A separate and often more consequential decision than the splitting method itself is **what context a chunk retains when it's retrieved in isolation**. A chunk that reads "it increased by 12% year over year" is useless without knowing what "it" refers to or which year, so production systems commonly prepend a short summary of the parent document, the section heading, or a one-line auto-generated context statement to each chunk before embedding it — sometimes called contextual retrieval — specifically so a chunk still makes sense stripped of its surrounding document. The chunk size itself is a real trade-off, not a fixed best practice: smaller chunks retrieve more precisely (less irrelevant material dilutes the match) but lose surrounding context that a bigger chunk would have preserved, and the right size is a property of the corpus and the query distribution, tuned by measuring retrieval quality directly rather than copied from a tutorial's default.
 
+A concrete example of the boundary problem, and of contextual retrieval fixing it, makes this easier to hold onto. Take a section of a company's Q3 earnings document:
+
+```
+Revenue reached $42M in the quarter, driven primarily by expansion
+in the enterprise segment. Operating margin held at 18%. This
+represented a 12% increase year over year, ahead of guidance.
+```
+
+A naive fixed-size splitter cutting every 20 words with no regard for sentence boundaries might produce:
+
+```
+Chunk A: "Revenue reached $42M in the quarter, driven primarily by
+          expansion in the enterprise segment. Operating margin held
+          at 18%. This represented a 12%"
+Chunk B: "increase year over year, ahead of guidance."
+```
+
+A query asking "what was the year-over-year increase" embeds closest to chunk B — and chunk B, alone, says only "increase year over year, ahead of guidance," with no number and no subject. The fact the user wanted is split across the boundary. Contextual retrieval addresses exactly this by prepending a short generated statement to chunk B before it's embedded and stored — something like *"This chunk is from Acme Corp's Q3 earnings report, discussing revenue growth."* — which doesn't fix the missing number, but a structure-aware or overlap-based split that kept the full sentence ("This represented a 12% increase year over year") intact in one chunk would have. This is why the splitting method and the context-retention step are described as two separate decisions above: one prevents the fact from being severed in the first place, the other makes a chunk interpretable even when some severing is unavoidable.
+
 ---
 
 ## Hybrid search: combining lexical and semantic
 
 Pure semantic search has a specific, predictable blind spot: it's bad at exact matches. Product SKUs, error codes, part numbers, rare proper nouns, and negation ("without dairy," "excluding 2023") are all cases where two pieces of text can be embedded close together despite one containing exactly the token the user needed and the other not containing it at all — the embedding model was trained to capture meaning, not to preserve exact tokens. Classic lexical retrieval, typified by **BM25**, is exactly the opposite: excellent at exact term matches, indifferent to synonyms and paraphrase.
 
-**Hybrid search** runs both retrieval methods against the same query and combines their results, because their failure modes barely overlap. A common way to combine them without needing to calibrate two different, incomparable similarity scores against each other is **Reciprocal Rank Fusion (RRF)**: rather than blending raw scores, RRF looks at each document's *rank* in each result list and gives it a score of roughly `1 / (k + rank)`, then sums that across lists — a document that ranks well in either list contributes meaningfully, and a document that ranks well in both dominates, with no need to normalize scores onto a common scale.
+BM25 scores a document $D$ against a query $Q$ by summing, over each query term $q_i$, how much that term's frequency in this specific document is worth, adjusted for how rare the term is overall and how long the document is:
+
+$$
+\text{BM25}(D, Q) = \sum_{i=1}^{n} \text{IDF}(q_i) \cdot \frac{f(q_i, D) \cdot (k_1 + 1)}{f(q_i, D) + k_1 \cdot \left(1 - b + b \cdot \dfrac{|D|}{\text{avgdl}}\right)}
+$$
+
+Reading each piece: $f(q_i, D)$ is how many times term $q_i$ appears in document $D$; $\text{IDF}(q_i)$ (inverse document frequency) is large for rare terms and small for common ones, so matching "furosemide" counts for far more than matching "the"; $|D|/\text{avgdl}$ compares this document's length to the corpus average, so a long document doesn't win purely by containing more words; and $k_1$ (commonly around 1.2–2.0) and $b$ (commonly around 0.75) control, respectively, how quickly additional occurrences of a term stop adding score (saturation — the fifth occurrence of a word barely adds more than the fourth did) and how strongly document length is penalized. The saturation behavior is the detail worth being able to explain: a document that says "return policy" once is judged nearly as relevant, for that term, as one that repeats it ten times — the score curve flattens quickly, which is exactly the intended behavior, since ten repetitions of a term rarely means a document is ten times more relevant to it, and without that saturation term BM25's ancestor (plain term frequency scoring) was easy to game by repetition.
+
+**Hybrid search** runs both retrieval methods against the same query and combines their results, because their failure modes barely overlap. A common way to combine them without needing to calibrate two different, incomparable similarity scores against each other is **Reciprocal Rank Fusion (RRF)**: rather than blending raw scores, RRF looks at each document's *rank* in each result list and gives it a score of
+
+$$
+\text{RRF}(d) = \sum_{r \in \text{rankings}} \frac{1}{k + \text{rank}_r(d)}
+$$
+
+summed across every ranked list $d$ appears in, where $\text{rank}_r(d)$ is $d$'s position in ranking $r$ (1st, 2nd, 3rd...) and $k$ is a small constant (commonly 60) that softens the impact of very top ranks so one list can't dominate purely by putting something at position 1. A document that ranks well in either list contributes meaningfully, and a document that ranks well in both dominates, with no need to normalize scores onto a common scale — which is the whole point, since a BM25 score and a cosine similarity score aren't measured in comparable units to begin with.
+
+A worked example makes the fusion concrete. Say a query returns these two independently-ranked lists:
+
+| Rank | Dense (vector) results | Lexical (BM25) results |
+|---|---|---|
+| 1 | Doc B | Doc A |
+| 2 | Doc A | Doc C |
+| 3 | Doc D | Doc B |
+
+With $k = 60$, Doc A's RRF score is its contribution from each list it appears in: rank 2 in dense ($1/(60+2) = 1/62 \approx 0.0161$) plus rank 1 in lexical ($1/(60+1) = 1/61 \approx 0.0164$), for a total of about $0.0325$. Doc B scores rank 1 in dense ($1/61 \approx 0.0164$) plus rank 3 in lexical ($1/63 \approx 0.0159$), for about $0.0323$ — essentially tied with Doc A, because each ranked highly in one list and reasonably in the other. Doc C, appearing only in the lexical list at rank 2, scores just $1/62 \approx 0.0161$ — roughly half of A or B's combined score, correctly reflecting that a single moderate placement is weaker evidence than two independent, converging signals. Doc D, appearing only in dense at rank 3, scores similarly low. The fused ranking becomes A, B, C, D (A and B essentially tied, both far ahead of documents that only one retriever found) — which is exactly the property that makes RRF useful: agreement between two independent, differently-biased retrievers is treated as stronger evidence than either retriever's raw confidence.
+
+```mermaid
+flowchart LR
+    Q["User query"] --> Dense["Dense retriever<br/>(embeddings + ANN index)"]
+    Q --> Sparse["Lexical retriever<br/>(BM25 / inverted index)"]
+    Dense --> RankD["Ranked list A<br/>(by cosine similarity)"]
+    Sparse --> RankS["Ranked list B<br/>(by BM25 score)"]
+    RankD --> Fuse["Reciprocal Rank Fusion<br/>combine by rank, not raw score"]
+    RankS --> Fuse
+    Fuse --> Top["Fused top-k candidates"]
+    Top --> Rerank["Cross-encoder reranker<br/>(see next section)"]
+    Rerank --> Final["Final ranked results"]
+```
 
 A middle path between pure sparse and pure dense retrieval is **learned sparse retrieval** (the SPLADE family is the usual reference point), which uses a language model to expand a document into a weighted bag of vocabulary terms — including terms that don't literally appear in the text but are strongly implied by it — and then searches that expanded representation with the same inverted-index machinery BM25 uses. It captures some of the "meaning beyond exact words" benefit of dense embeddings while staying inside an infrastructure stack that's cheap, mature, and easy to filter and update.
 
@@ -114,6 +269,17 @@ A large share of retrieval failures never make it to the ranking stage — they 
 
 **Query rewriting** takes the user's raw input and reformulates it into something more retrievable — expanding an abbreviation, resolving a pronoun against conversation history ("what about the enterprise tier?" needs to become a self-contained query once you know what "enterprise tier" refers to), or simplifying a rambling question into its retrievable core. **Query expansion** adds related terms or phrasings to increase the chance of matching relevant documents that use different words for the same concept. **HyDE** (Hypothetical Document Embeddings) is a specific and slightly counterintuitive trick worth knowing: instead of embedding the user's question directly, you ask a language model to write a hypothetical answer to it, and embed *that* — the reasoning being that an answer-shaped piece of text is closer, in embedding space, to the answer-shaped documents you're trying to retrieve than a question-shaped query is.
 
+```mermaid
+flowchart LR
+    Q["User query:<br/>'why does chunking<br/>hurt retrieval?'"] --> LLM["LLM writes a plausible-looking<br/>hypothetical answer<br/>(not fact-checked, never shown<br/>to the user)"]
+    LLM --> H["Hypothetical answer text:<br/>'Chunking hurts retrieval<br/>when a boundary splits a<br/>fact from its context...'"]
+    H --> Enc["Embed the hypothetical<br/>answer, not the question"]
+    Enc --> Search["Search the index with<br/>that embedding"]
+    Search --> Real["Real documents retrieved —<br/>closer in embedding space to an<br/>answer-shaped hypothetical text<br/>than to a question-shaped query"]
+```
+
+The reason this works despite the hypothetical answer being potentially wrong in its specifics: retrieval only needs the *embedding* of the hypothetical answer to land near the right real documents, not the answer's content to be true. A question ("why does chunking hurt retrieval?") and its answer live in different regions of embedding space almost by construction — questions are phrased as questions, answers as statements — while two answers to the same question, even an invented one and a real one, tend to use similar vocabulary and phrasing and land close together.
+
 For questions that can't be answered by a single retrieval call, **query decomposition** breaks a complex question into a sequence of simpler sub-questions, retrieves for each, and only then composes an answer — the standard tool for multi-hop questions like "did the company that acquired our biggest 2023 competitor also raise prices last quarter," which requires resolving one fact before you even know what to search for next. And when a system has more than one place to search — a document store, a structured database, a web search tool, an internal wiki — **routing** decides, per query, which source or combination of sources is worth querying at all, which matters both for latency and for not polluting the model's context with irrelevant results from sources that were never going to help.
 
 ---
@@ -122,7 +288,30 @@ For questions that can't be answered by a single retrieval call, **query decompo
 
 The first-pass retriever — vector search, BM25, or hybrid fusion of both — is optimized to be cheap enough to run over the entire corpus, and that cheapness comes at the cost of precision: the bi-encoder architecture behind vector search, by design, never lets the query and a candidate document interact directly, so it can miss relevance signals that only show up when you actually read both together. **Reranking** fixes this by taking the top handful of candidates from the first pass — typically tens to a few hundred — and re-scoring them with a much more expensive model that can afford to look at every candidate individually, because the candidate set is now small.
 
-**Cross-encoders** are the standard reranker: the query and one candidate document are concatenated and passed through a transformer together, so every token can attend to every other token across both, producing a relevance score that's substantially more accurate than a vector similarity score. **Late-interaction models**, of which ColBERT is the reference architecture, sit between bi-encoders and cross-encoders: they encode the query and document into sets of token-level vectors independently (so some precomputation is still possible, unlike a full cross-encoder) but compute similarity as a sum of per-token maximum similarities rather than a single vector comparison, recovering much of the cross-encoder's precision at a fraction of the cost. And an increasingly common option is using a general-purpose LLM directly as a reranker — prompting it to score or rank a shortlist of passages — which is flexible and easy to iterate on but slower and more expensive per call than a dedicated reranking model.
+```mermaid
+flowchart TB
+    subgraph BiEncoder["Bi-encoder (first-pass retrieval)"]
+        direction LR
+        Q1["Query"] --> EncQ1["Encoder"] --> VQ1["Query vector"]
+        D1["Document"] --> EncD1["Same encoder,<br/>run offline"] --> VD1["Document vector"]
+        VQ1 -.->|"cosine similarity<br/>(cheap, no interaction)"| VD1
+    end
+    subgraph CrossEncoder["Cross-encoder (reranking)"]
+        direction LR
+        Q2["Query"] --> Concat["Query + document<br/>fed in together"]
+        D2["Document"] --> Concat
+        Concat --> Transformer["Transformer attends<br/>across both jointly"]
+        Transformer --> Score["Single relevance score<br/>(expensive, one pass per document)"]
+    end
+```
+
+**Cross-encoders** are the standard reranker: the query and one candidate document are concatenated and passed through a transformer together, so every token can attend to every other token across both, producing a relevance score that's substantially more accurate than a vector similarity score. **Late-interaction models**, of which ColBERT is the reference architecture, sit between bi-encoders and cross-encoders: they encode the query and document into sets of token-level vectors independently (so some precomputation is still possible, unlike a full cross-encoder), then compute similarity with a specific operation called **MaxSim** — for every query token, find its single most similar document token, then sum those best-matches across all query tokens:
+
+$$
+\text{MaxSim}(Q, D) = \sum_{i=1}^{|Q|} \max_{j=1}^{|D|} \, \vec{q}_i \cdot \vec{d}_j
+$$
+
+where $\vec{q}_i$ is the embedding of the $i$-th query token and $\vec{d}_j$ the embedding of the $j$-th document token. A small worked example: for the query "return policy" (2 tokens) against a document "our refund terms allow returns within 30 days" (8 tokens), MaxSim doesn't compute one score for the whole document — it asks, separately, "which document token is most similar to 'return'?" (likely "returns," a high score) and "which document token is most similar to 'policy'?" (likely "terms," a moderate score), then adds those two best-match scores together. This is why it's called *late* interaction: the query and document are still encoded independently (late-interaction models can precompute and store document token vectors, unlike a cross-encoder), but the comparison happens at the fine-grained token level instead of collapsing each text into one vector first — recovering much of a cross-encoder's precision, since exact-phrase and localized matches survive that a single pooled vector would blur together, at a fraction of the cost, since document-side computation is still precomputed offline. And an increasingly common option is using a general-purpose LLM directly as a reranker — prompting it to score or rank a shortlist of passages — which is flexible and easy to iterate on but slower and more expensive per call than a dedicated reranking model.
 
 The economics of a two-stage pipeline are what make this worth doing: retrieving 1,000 candidates cheaply and reranking only the top 50–100 costs far less than either running an expensive model over the whole corpus or accepting the first pass's mediocre precision. The trade-off to defend explicitly in any design is the added latency of a second model call in the critical path — usually tens to low hundreds of milliseconds — against the improvement in what actually reaches the generation step, since a language model that reads irrelevant retrieved context tends to write worse answers regardless of how good it is.
 
@@ -134,11 +323,43 @@ Everything above describes a single retrieval event: one query goes in, one rank
 
 The simplest version of this is a model with a search tool exposed through function calling: instead of a fixed retrieval step baked into the pipeline, the model itself decides when to call the tool, what query to send, and whether the results warrant another call. This alone buys something a fixed pipeline can't: the model can notice that its first search came back empty or off-topic and try a different phrasing, which is exactly the kind of judgment call that's expensive to hard-code for every possible query shape.
 
-A step further is an explicit **iterative or self-reflective retrieval loop**: after each search, the model (or a lightweight classifier) explicitly evaluates whether the retrieved context is sufficient to answer, and if not, generates a follow-up query targeting specifically what's missing, rather than blindly repeating the same search. This is the mechanism behind **multi-hop reasoning across sources** — the "did the company that acquired our biggest competitor also raise prices" example from the query-decomposition section above becomes tractable precisely because the agent can resolve the first fact, realize it now needs a second, different search, and issue it, rather than needing that whole chain planned out in advance.
+A step further is an explicit **iterative or self-reflective retrieval loop**: after each search, the model (or a lightweight classifier) explicitly evaluates whether the retrieved context is sufficient to answer, and if not, generates a follow-up query targeting specifically what's missing, rather than blindly repeating the same search.
+
+```mermaid
+flowchart TD
+    Start["Question: 'Did the company that<br/>acquired our biggest 2023 competitor<br/>also raise prices last quarter?'"] --> S1["Search 1:<br/>'who acquired [competitor] in 2023'"]
+    S1 --> R1["Read results:<br/>finds the acquirer's name"]
+    R1 --> D1{"Enough to<br/>answer yet?"}
+    D1 -- "no — still need<br/>pricing info" --> S2["Search 2:<br/>'[acquirer] price increase<br/>last quarter'"]
+    S2 --> R2["Read results:<br/>finds a pricing announcement"]
+    R2 --> D2{"Enough to<br/>answer yet?"}
+    D2 -- "yes" --> Answer["Compose final answer<br/>citing both searches"]
+    D2 -- "no — ambiguous,<br/>try again" --> S3["Search 3: reformulate<br/>with a narrower query"]
+    S3 --> R2
+```
+
+This is the mechanism behind **multi-hop reasoning across sources** — the "did the company that acquired our biggest competitor also raise prices" example above becomes tractable precisely because the agent can resolve the first fact, realize it now needs a second, different search, and issue it, rather than needing that whole chain planned out in advance. Note the loop's exit condition in the diagram: it's the "enough to answer yet?" check, decided fresh after every search, that keeps this from degenerating into either stopping too early (answering off the first search, the failure mode a fixed one-shot pipeline can't avoid) or never stopping at all (the runaway-loop failure mode covered later in this chapter).
 
 **Web-search grounding** is the same pattern applied to the open web instead of a private corpus: the model is given a search tool backed by a live web index, it issues queries, reads returned snippets or full pages, and is expected to cite the sources it used in its final answer. The engineering problem here shifts from index construction (you're not building the web's index) to source selection, snippet quality, and citation accuracy — making sure the answer's claims actually trace back to the pages the model says they do, which matters as much for trust as for correctness.
 
-At the largest scale, this becomes a **multi-agent research architecture**: a planner agent breaks a broad question into independent sub-investigations, dispatches parallel searcher agents — each running its own search-read-decide loop against a different angle or source — and a synthesizer agent combines their findings, with citations, into a final answer. This is the pattern behind "deep research"-style products, and it holds up well specifically because search is a *reading* task: each subagent goes off, explores independently, and comes back with a distilled summary rather than a piece of prose that has to be stitched together with everyone else's into one coherent whole. That's the opposite of a *writing* task split across agents — several people jointly drafting one document tends to produce something incoherent, because each contributor writes differently — and it's why fanning search out across agents is comparatively safe while fanning out, say, code generation or long-form writing across agents is comparatively fragile. The cost of doing this is real — a multi-agent research run can consume an order of magnitude more tokens than a single-shot answer, since every searcher agent runs its own model calls and the synthesizer has to read all of their outputs — so the design question is always whether the value of a more thorough, multi-source answer justifies that spend for the query at hand, not whether the architecture is impressive.
+At the largest scale, this becomes a **multi-agent research architecture**: a planner agent breaks a broad question into independent sub-investigations, dispatches parallel searcher agents — each running its own search-read-decide loop against a different angle or source — and a synthesizer agent combines their findings, with citations, into a final answer.
+
+```mermaid
+flowchart TB
+    Q["Broad question:<br/>'How is our top 3 competitors'<br/>pricing strategy shifting?'"] --> Planner["Planner agent:<br/>decomposes into independent<br/>sub-investigations"]
+    Planner --> S1["Searcher agent 1:<br/>Competitor A pricing"]
+    Planner --> S2["Searcher agent 2:<br/>Competitor B pricing"]
+    Planner --> S3["Searcher agent 3:<br/>Competitor C pricing"]
+    S1 -->|"runs its own<br/>search-read-decide loop"| F1["Distilled finding<br/>+ citations"]
+    S2 -->|"runs its own<br/>search-read-decide loop"| F2["Distilled finding<br/>+ citations"]
+    S3 -->|"runs its own<br/>search-read-decide loop"| F3["Distilled finding<br/>+ citations"]
+    F1 --> Synth["Synthesizer agent:<br/>combines findings into<br/>one cited answer"]
+    F2 --> Synth
+    F3 --> Synth
+    Synth --> Final["Final answer,<br/>with citations back<br/>to each source"]
+```
+
+Each searcher agent returns a short, distilled finding rather than its raw search transcript — the synthesizer reads three summaries, not three full research sessions — which is exactly what keeps this pattern tractable for a *reading* task the way it wouldn't be for a *writing* task. This is the pattern behind "deep research"-style products, and it holds up well specifically because search is a *reading* task: each subagent goes off, explores independently, and comes back with a distilled summary rather than a piece of prose that has to be stitched together with everyone else's into one coherent whole. That's the opposite of a *writing* task split across agents — several people jointly drafting one document tends to produce something incoherent, because each contributor writes differently — and it's why fanning search out across agents is comparatively safe while fanning out, say, code generation or long-form writing across agents is comparatively fragile. The cost of doing this is real — a multi-agent research run can consume an order of magnitude more tokens than a single-shot answer, since every searcher agent runs its own model calls and the synthesizer has to read all of their outputs — so the design question is always whether the value of a more thorough, multi-source answer justifies that spend for the query at hand, not whether the architecture is impressive.
 
 ---
 
@@ -146,7 +367,35 @@ At the largest scale, this becomes a **multi-agent research architecture**: a pl
 
 A search system can look good in a demo and still be badly miscalibrated, so evaluation has to happen at more than one layer.
 
-**Offline IR metrics** measure the retriever in isolation, against a labeled set of queries with known relevant documents: **recall@k** (of the relevant documents, what fraction appear in the top k results), **MRR** — mean reciprocal rank (how high up the first relevant result appears, averaged across queries), and **nDCG** — normalized discounted cumulative gain (which additionally weights *how* relevant each result is, not just whether it's relevant, and discounts results that appear lower in the list). These are necessary because they isolate retrieval quality from everything downstream, but they're not sufficient for a RAG system, because a retriever can score well on recall@k while still returning a passage that's topically related but doesn't actually contain the answer, and a generation step reading that passage will confidently write something wrong.
+**Offline IR metrics** measure the retriever in isolation, against a labeled set of queries with known relevant documents. Take one query with a ranked list of 5 returned documents, where a human labeler has marked relevance on a 0–3 scale (0 = irrelevant, 3 = perfectly relevant), and the true relevant set for this query is $\{D_2, D_3, D_5\}$:
+
+| Rank | Document | Relevance grade |
+|---|---|---|
+| 1 | $D_1$ | 0 |
+| 2 | $D_2$ | 3 |
+| 3 | $D_4$ | 0 |
+| 4 | $D_3$ | 2 |
+| 5 | $D_5$ | 1 |
+
+**Recall@k** asks: of the relevant documents that exist, what fraction appear in the top $k$ results?
+
+$$
+\text{recall@k} = \frac{|\{\text{relevant docs}\} \cap \{\text{top } k \text{ results}\}|}{|\{\text{relevant docs}\}|}
+$$
+
+At $k=5$ here, all three relevant documents ($D_2$, $D_3$, $D_5$) appear somewhere in the top 5, so recall@5 $= 3/3 = 1.0$ — perfect. But at $k=2$, only $D_2$ has appeared yet, so recall@2 $= 1/3 \approx 0.33$. This is the number that tells you whether the *retriever* has a ceiling problem: no reranker or prompt can recover a document recall@k never surfaced in the first place.
+
+**MRR** (mean reciprocal rank) looks only at how high up the *first* relevant result lands, per query, then averages across queries: $\text{RR} = 1/\text{rank of first relevant result}$. Here the first relevant document ($D_2$) is at rank 2, so this query's reciprocal rank is $1/2 = 0.5$. Averaged over many queries, MRR tells you how quickly a user typically finds *something* useful — it says nothing about whether the rest of the list is any good, which is the gap nDCG closes.
+
+**nDCG** (normalized discounted cumulative gain) additionally weights *how* relevant each result is, not just whether it's relevant, and discounts relevance that shows up lower in the list, since a user is less likely to read that far. Discounted cumulative gain at position $i$ divides each relevance grade by $\log_2(i+1)$:
+
+$$
+\text{DCG@k} = \sum_{i=1}^{k} \frac{\text{rel}_i}{\log_2(i+1)}
+$$
+
+For the table above: $\text{DCG@5} = \dfrac{0}{\log_2 2} + \dfrac{3}{\log_2 3} + \dfrac{0}{\log_2 4} + \dfrac{2}{\log_2 5} + \dfrac{1}{\log_2 6} \approx 0 + 1.893 + 0 + 0.861 + 0.387 \approx 3.14$. On its own this number isn't interpretable, so it gets normalized against the *ideal* DCG — the score this same set of relevance grades would get if sorted perfectly, best first: $3, 2, 1, 0, 0$ at positions 1–5, giving $\text{IDCG@5} = \dfrac{3}{\log_2 2} + \dfrac{2}{\log_2 3} + \dfrac{1}{\log_2 4} \approx 3 + 1.262 + 0.5 = 4.76$. Then $\text{nDCG@5} = \text{DCG@5} / \text{IDCG@5} \approx 3.14 / 4.76 \approx 0.66$ — a single number between 0 and 1 that reflects both whether relevant documents were found and whether they were ranked close to where a perfect system would have put them. The gap between recall@5's perfect $1.0$ and nDCG@5's $0.66$ is informative on its own: everything relevant *was* retrieved, but the ordering put the second-best document ($D_3$, grade 2) at rank 4 instead of rank 2, which is exactly the kind of ranking-quality problem recall@k is blind to and nDCG is built to catch.
+
+These offline metrics are necessary because they isolate retrieval quality from everything downstream, but they're not sufficient for a RAG system, because a retriever can score well on recall@k while still returning a passage that's topically related but doesn't actually contain the answer, and a generation step reading that passage will confidently write something wrong.
 
 That gap is why RAG evaluation typically adds **LLM-judge scoring** on top of IR metrics: a separate model call graded on whether the retrieved context actually supports the generated answer (**groundedness**) and whether the retrieved passages are relevant to the query at all, both scored against rubrics rather than binary labels, since "somewhat relevant" is a real and common outcome. Any judge used this way needs its own validation before it's trusted — measuring how often it agrees with human ratings on a sample of the same queries — because an unvalidated judge just replaces one uncertain signal with another one dressed up to look authoritative.
 
@@ -158,7 +407,28 @@ The highest-leverage evaluation work in a search system, RAG or otherwise, isn't
 
 ## Production realities
 
-A search pipeline's latency budget is the sum of every stage in it — embedding the query, hitting the vector index, running lexical retrieval in parallel, fusing the two, reranking the shortlist, and, if there's a generation step, running the language model over the assembled context — and each of those stages has a different latency profile and a different way of degrading under load. Knowing where the budget goes is what lets you decide, for instance, that a reranking stage is worth 80ms of added latency because it measurably improves what reaches generation, or that a given query class doesn't need reranking at all.
+A search pipeline's latency budget is the sum of every stage in it — embedding the query, hitting the vector index, running lexical retrieval in parallel, fusing the two, reranking the shortlist, and, if there's a generation step, running the language model over the assembled context — and each of those stages has a different latency profile and a different way of degrading under load.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant E as Query embedding
+    participant V as Vector index
+    participant L as Lexical index
+    participant F as RRF fusion
+    participant R as Reranker
+    participant G as Generation (LLM)
+    U->>E: query text
+    E->>V: query vector (~15ms)
+    E->>L: query text (parallel, ~5ms)
+    V-->>F: top candidates (~20ms)
+    L-->>F: top candidates (~10ms)
+    F->>R: fused shortlist (~5ms fusion)
+    R->>G: reranked top-k (~80ms reranking)
+    G-->>U: generated answer (~1500ms)
+```
+
+The illustrative numbers above aren't universal defaults — measure your own pipeline — but the shape they reveal generalizes: retrieval and reranking together often cost under 150ms, while generation dominates total latency by an order of magnitude. That asymmetry is exactly why it's worth spending an extra 80ms on reranking if it measurably improves what reaches generation: the retrieval side is cheap enough that improving its precision is nearly free relative to the cost you're already paying downstream, while a generation step reading poorly-ranked context wastes the expensive 1500ms on a wrong answer regardless of how good the model is. Knowing where the budget goes is what lets you decide, for instance, that a given query class doesn't need reranking at all, because its first-pass precision is already high enough that the added 80ms buys nothing measurable.
 
 **Freshness** is a recurring tension: an index that updates in near-real time is more expensive to maintain (see the base-index-plus-delta-index pattern above) than one that's rebuilt in batches, and the right answer depends entirely on how stale an answer is allowed to be — a customer support knowledge base that changes a few times a week tolerates a very different refresh cadence than a system indexing live inventory or prices.
 
@@ -181,6 +451,20 @@ A second, distinct risk is **corpus poisoning**: if anything that gets indexed c
 The theory above combines differently depending on what's being searched and who's searching it. A few recurring, named patterns:
 
 **Enterprise and workplace search** (the pattern popularized by products like Glean) is defined less by its ranking algorithm than by its integration surface: it federates across many source systems — chat, wikis, tickets, code, documents — each with its own permission model, and the hard engineering problem is keeping a unified index in sync with all of those permission boundaries as they change, not the relevance ranking itself. Freshness matters because stale permission state is a security bug, not just a quality bug.
+
+```mermaid
+flowchart TD
+    U["Employee query"] --> ANN["ANN search across the<br/>unified index (all documents,<br/>regardless of who can see them)"]
+    ANN --> Candidates["Top-k candidates,<br/>ranked purely by relevance"]
+    Candidates --> ACL{"For each candidate:<br/>is THIS user authorized<br/>to see it, right now?"}
+    ACL -- "yes" --> Keep["Keep in results"]
+    ACL -- "no" --> Drop["Drop — regardless of<br/>how relevant it scored"]
+    Keep --> Final["Final results shown to user"]
+
+    ACLStore[("Permission graph,<br/>synced continuously from<br/>every source system")] -.->|"feeds live<br/>authorization checks"| ACL
+```
+
+The ordering in this diagram is the entire point: the permission check runs on every candidate the ranking step produced, *before* anything reaches the user, and it has to reflect the source system's permissions at query time, not at indexing time — an employee who lost access to a document yesterday must not see it today just because the index hasn't caught up. This is a fundamentally different problem from the ordinary metadata filtering covered earlier in this chapter: a relevance miss degrades quality, but an authorization miss here is a data breach, so the check has to be enforced as a hard gate at the index or retrieval layer rather than as a ranking signal that a confident-enough relevance score could ever override.
 
 **E-commerce product search** blends semantic and lexical retrieval (a shopper's query is natural language, but SKUs and brand names need exact matching) with business signals that have nothing to do with textual relevance — inventory availability, margin, promotional priority, and historical popularity — folded into the final ranking function, plus personalization based on the shopper's own history. The interesting failure mode here is a system that's textually excellent but commercially blind: perfectly relevant results that are out of stock or that ignore the fact that the business would rather surface a different, similar item.
 
