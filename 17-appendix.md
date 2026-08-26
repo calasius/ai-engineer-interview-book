@@ -76,4 +76,4 @@ Prepare five STAR stories where the axis is **a failure you caught by measuring*
 
 ---
 
-[← Stack and deployment](16-stack-and-deployment.md) · [Contents](README.md)
+[← Stack and deployment](16-stack-and-deployment.md) · [Contents](README.md) · [Next: AI-assisted search →](18-ai-search.md)
