@@ -28,7 +28,7 @@ A preparation guide for senior AI engineering roles. Around 125 questions with a
 | 15 | [Monitoring and evaluation by use case](15-monitoring-by-use-case.md) | What to put on the dashboard, per archetype |
 | 16 | [Stack, cloud services, and deployment](16-stack-and-deployment.md) | Layer-by-layer options, cloud equivalents, rollout |
 | 17 | [Appendix: numbers and phrases](17-appendix.md) | What to memorize |
-| 18 | [AI-assisted search](18-ai-search.md) | Embeddings and model selection, semantic vs. exact-term retrieval, vector DB landscape and per-DB config, chunking, hybrid search, reranking, learning to rank, agentic search — with worked equations and architecture diagrams |
+| 18 | [AI-assisted search](18-ai-search.md) | Embeddings and model selection, semantic vs. exact-term retrieval, vector DB landscape and per-DB config, chunking, hybrid search, GraphRAG, reranking, learning to rank, click models, agentic search — with worked equations and architecture diagrams |
 
 ---
 
