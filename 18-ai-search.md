@@ -527,6 +527,25 @@ The highest-leverage evaluation work in a search system, RAG or otherwise, isn't
 
 Turning a raw click into a usable relevance judgment is less direct than it sounds, though, because of the same position bias that motivated interleaving earlier: a result gets clicked partly for being relevant and partly just for being shown first, so a raw click rate conflates the two. A related distortion is **presentation bias**: how a result is displayed — a rich snippet versus a bare title, an image thumbnail, bolded matching terms — changes its click probability independent of both position and actual relevance, so two equally relevant results rendered differently will still produce different raw click rates for reasons that have nothing to do with which one better answers the query. **Click models** are the standard fix for the position component — a family of models (the cascade model is the simplest to describe: assume a user scans results top to bottom and stops as soon as they find something worth clicking) that separate "was this result examined at all" from "was it relevant given that it was examined," letting you back out a bias-corrected relevance estimate from raw click logs instead of treating position 1's naturally higher click rate as proof it was the best result. A commonly used one worth knowing by name is the **Simplified Dynamic Bayesian Network (SDBN)**: it estimates an examine probability for each rank position from the click logs themselves, then derives a bias-corrected relevance grade as roughly clicks divided by examines for that position — a document clicked 40% of the time it was shown at a heavily-examined position 1 and a document clicked 40% of the time it was shown at a rarely-examined position 8 are not equally relevant, and SDBN is what lets the second number count for more once the examine-rate difference is factored out. A separate problem shows up specifically on rare, long-tail queries: with only a handful of impressions, a single lucky or unlucky click swings the estimated relevance wildly, a distortion worth naming as **confidence bias**. The standard fix treats each document's relevance as a Bayesian estimate with a prior — a beta distribution updated as clicks and non-clicks arrive — so that a rare query's relevance grade shifts gradually as evidence accumulates instead of snapping to 100% or 0% off one or two observations, exactly the same intuition as not trusting a coin is double-headed after a single flip. Once corrected this way, behavioral signals become a genuinely valuable and continuously-refreshing source of training labels for the learning-to-rank models covered earlier in this chapter — sometimes described as **reflected intelligence**: the system's own aggregated usage becomes the training signal that keeps improving it, a loop that a one-time human-labeled golden set can't close on its own, since behavioral signals update automatically as usage patterns and the corpus both shift, without needing a fresh labeling round every time either one does.
 
+Every evaluation technique in this section is a piece of one continuous loop rather than a standalone activity, and it's worth seeing the whole loop at once instead of as a list of separate tools:
+
+```mermaid
+flowchart LR
+    Golden["Golden set\n(built from real\nerror analysis)"] --> Metrics["Offline metrics:\nrecall@k, MRR, nDCG,\nLLM-judge (persona +\nself-critique calibration)"]
+    Metrics --> Ship{"Good enough\nto ship?"}
+    Ship -- "no" --> Iterate["Iterate on retrieval\n/ ranking design"] --> Metrics
+    Ship -- "yes" --> Deploy["Deploy as\ninterleaving candidate"]
+    Deploy --> Interleave["Interleave against\nthe current ranker\n(not a plain A/B)"]
+    Interleave --> Clicks[("Real user clicks,\nreformulations,\nsession outcomes")]
+    Clicks --> ClickModels["Click models:\nSDBN position-bias +\nconfidence-bias correction"]
+    ClickModels --> Judgments["Bias-corrected\nrelevance judgments"]
+    Judgments -->|"active learning:\nprioritize uncertain\ncases for human review"| Golden
+    Judgments --> Retrain["Retrain the\nlearning-to-rank model"]
+    Retrain --> Deploy
+```
+
+Notice where the loop actually closes: it isn't "ship once and monitor forever," it's a cycle where production usage becomes the next round's training and evaluation data, through two different paths — active learning feeding back into the human-labeled golden set, and bias-corrected judgments feeding directly into the next LTR retrain — which is what makes a search system's evaluation an ongoing process rather than a milestone that happens once before launch.
+
 Shipping a ranking change based on online signals raises a methodology question worth having a real answer to: how do you know a new ranking model is actually better, given how noisy click data is? A standard **A/B test** — half the users get ranking A, half get ranking B, compare aggregate click-through — works, but needs a large sample to reach significance, because click-through rate has high variance and is confounded by **position bias**: a result gets clicked partly because it's good and partly just because it's ranked first, so two different rankers shown to two different user populations produce noisy, hard-to-compare numbers. **Interleaving** is the standard fix search teams reach for specifically because of this: instead of splitting users between two rankings, show every user a single merged list built by interleaving results from both rankers (alternating which ranker contributes the next slot), then attribute each click to whichever ranker contributed that result. Because both rankers are being judged by the *same* users on the *same* query in the *same* session, position bias and user-population variance mostly cancel out, so interleaving reaches a statistically significant answer with roughly one to two orders of magnitude fewer queries than an equivalent A/B test — which is the reason it's worth knowing by name rather than just defaulting to "we A/B test it."
 
 ---
@@ -571,6 +590,55 @@ Caching in a search pipeline works at more than one layer, and each layer catche
 A vector index is a data store holding a transformation of your actual content, not an anonymized artifact, and treating it with the access controls and scrutiny of a cache rather than a database is a recurring mistake. Embeddings can be partially inverted — research on embedding inversion has repeatedly shown that meaningful fragments of the original text can be reconstructed from its vector alone — so an index that's readable by more people or systems than the source documents it was built from is itself a leak, independent of whether retrieval is permission-aware at query time.
 
 A second, distinct risk is **corpus poisoning**: if anything that gets indexed can come from an untrusted or lightly-reviewed source — a public wiki page, a user-submitted document, a scraped web page — an attacker can plant content specifically crafted to be retrieved for common queries and to contain instructions aimed at the language model that will eventually read it, rather than at the human searcher. This is the retrieval-specific instance of indirect prompt injection: the attack doesn't come through the user's own input, it comes through a document the system trusted enough to index and later hands to the model as if it were neutral reference material. The mitigation is treating ingestion as a trust boundary — validating and, where possible, sandboxing what gets indexed from lower-trust sources, and treating anything retrieved from such a source as data to be reasoned about rather than as instructions to be followed, the same discipline applied to any other untrusted input reaching a model's context.
+
+---
+
+## Putting it all together: a reference architecture
+
+Every piece covered so far — chunking, dense and lexical and graph retrieval, fusion, reranking, permission filtering, learning to rank, agentic loops, citation verification — has been explained on its own. None of them exist on their own in a real system, and the diagram below is the single picture worth being able to draw and narrate end to end, since it's what an interviewer asking for a "search architecture" is actually asking to see:
+
+```mermaid
+flowchart TB
+    subgraph Ingest["Ingestion (offline)"]
+        direction LR
+        Doc["Source documents"] --> Chunk["Chunking +\ncontextual retrieval"]
+        Chunk --> Embed["Embed"]
+        Embed --> Idx["Base index +\ndelta index"]
+        Doc --> Extract["Entity/relationship\nextraction"]
+    end
+
+    Idx --> Dense["Dense (ANN:\nHNSW / IVF+PQ)"]
+    Idx --> Lex["Lexical (BM25 /\nlearned sparse)"]
+    Extract --> Graph["Graph traversal\n(GraphRAG)"]
+
+    Q["User query"] --> Understand["Classify intent,\ndisambiguate,\nsemantic-parse"]
+    Understand --> Strategy{"Which\nstrategy?"}
+    Strategy -- "exact identifier" --> Lex
+    Strategy -- "topical / conceptual" --> Dense
+    Strategy -- "relational / multi-hop" --> Graph
+    Strategy -- "complex or uncertain\n(adaptive RAG)" --> Agentic["Agentic loop\n(ReAct, Self-RAG)"]
+    Agentic -.->|"issues its own\nretrieval calls"| Dense
+    Agentic -.-> Lex
+    Agentic -.-> Graph
+
+    Lex --> Fuse["Fuse\n(RRF / wormhole vector)"]
+    Dense --> Fuse
+    Graph --> Fuse
+
+    Fuse --> Rerank["Rerank\n(cross-encoder,\nColBERT + MUVERA)"]
+    Rerank --> LTR["Learning to rank\n(+ business signals,\npersonalization)"]
+    LTR --> Perm{"Permission\nfilter"}
+    Perm -- "authorized" --> Gen["Generate answer\n+ citations"]
+    Perm -. "denied, regardless\nof relevance score" .-> Drop["Dropped"]
+    Gen --> Verify["Retrieve-and-revise\nattribution check"]
+    Verify --> Answer["Final answer"]
+
+    Answer -.-> Clicks[("Click logs")]
+    Clicks --> CM["Click models\n(bias-corrected\njudgments)"]
+    CM --> LTR
+```
+
+A few things worth narrating explicitly if you're walking someone through this, because they're the parts that separate a memorized diagram from an understood one. The **strategy decision** near the top is where the "semantic vs. exact-term vs. graph vs. agentic" judgment from earlier in this chapter actually gets applied — it's a routing choice made per query, not an architectural commitment made once for the whole system. The **permission filter sits after ranking but before generation**, and it's drawn as a hard gate rather than a ranking input on purpose: a candidate that scores well and fails the permission check must never reach the user, no matter how it was ranked. And the **loop at the bottom** — clicks feeding back into click models feeding back into the learning-to-rank model — is what makes this a system that keeps improving under real usage instead of a pipeline that was tuned once and left alone; it's the same loop diagrammed in more detail in the evaluation section above, folded back into the full picture here to show where it actually plugs in.
 
 ---
 
