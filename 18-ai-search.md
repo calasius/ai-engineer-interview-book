@@ -322,7 +322,34 @@ flowchart LR
     Rerank --> Final["Final ranked results"]
 ```
 
-RRF is the standard fusion mechanism, but it isn't the only shape this combination can take, and a lesser-known alternative — sometimes called a **wormhole vector** — is worth knowing because it optimizes for a different property: explainability rather than raw ranking quality. Instead of computing two independent ranked lists and merging them by rank, this technique runs the lexical search first, takes the *documents* it returns, pools their dense embeddings into a single new vector (an average is typical), and uses that pooled vector — rather than an embedding of the raw query — as the entry point for a dense search, effectively using the lexical retriever to locate a promising neighborhood in embedding space and then jumping ("wormholing") into it. The advantage over RRF isn't primarily quality — it's that the intermediate step is a cluster of real, inspectable documents rather than an opaque similarity number, so a system built this way can extract the keywords or attributes that actually define that neighborhood and offer a human-readable explanation for why a set of results was retrieved, something a raw cosine similarity score never provides. It's a niche technique next to RRF's ubiquity, but a useful reminder that fusing two retrieval signals doesn't have to mean blending their scores — traversing from one retrieval space into another using the first retriever's own output as the bridge is a legitimate, different-shaped answer to the same underlying problem.
+RRF is the standard fusion mechanism, but it isn't the only shape this combination can take, and a lesser-known alternative — called a **wormhole vector** — is worth knowing because it solves a problem RRF structurally can't: connecting retrieval spaces that don't produce comparable rankings for the same query at all. RRF fuses two *rankings of the same query*; a wormhole vector instead uses the *documents* one space retrieves to construct a brand-new query in a completely different space. The general recipe is four steps: query a source space, take its top-K retrieved documents, look up those same documents' representations in a target space and pool them (typically a normalized average) into a single "wormhole vector," then use that pooled vector as the query against the target space. Querying in the lexical space and wormholing into the dense space is the easy direction — average the embeddings of the keyword-matched documents to get a "concept centroid" in embedding space — while going the other way, deriving a keyword query that explains a given dense vector, is a genuinely harder inverse problem, since it means turning a float array back into words rather than the reverse.
+
+What makes this more than a hybrid-search variant is that the technique isn't limited to two spaces. A **behavioral space** — the same collaborative-filtering / matrix-factorization latent space behind the personalization mechanics covered later in this chapter, built from user clicks and purchases rather than from text at all — can serve as a source or target space exactly like the lexical and dense ones, and the traversal is explicitly **composable across all three**: a dense → behavioral → sparse chain, for instance, starts from a semantically-similar set of documents, pools their behavioral embeddings to find what users who engaged with *those* documents also tended to engage with, and surfaces keyword concepts describing that behaviorally-adjacent cluster — a path RRF has no mechanism to express at all, since it was never designed to fuse a ranking against a signal that isn't itself a per-query ranking. This is also where the earlier explainability point actually comes from: because each hop's intermediate result is a cluster of real, inspectable documents rather than an opaque score, a system built this way can extract the keywords or attributes that define any given cluster along the chain, offering a human-readable account of *why* a result surfaced that a raw similarity number never provides. It's a niche technique next to RRF's ubiquity, but a genuinely different tool — worth reaching for specifically when a corpus has more than text, and the connections worth surfacing live in how users behaved rather than in what any document says.
+
+```mermaid
+flowchart LR
+    Q["Query:\n'wireless keyboard'"] --> S1
+
+    subgraph Sparse["Sparse space (BM25)"]
+        S1(("keyword-matched\ndocs"))
+    end
+    subgraph Dense["Dense space (embeddings)"]
+        D1(("pooled\nwormhole vector"))
+        D2(("semantically similar\ndocs"))
+    end
+    subgraph Behavioral["Behavioral space\n(collaborative filtering)"]
+        B1(("pooled\nwormhole vector"))
+        B2(("behaviorally adjacent\ndocs"))
+    end
+
+    S1 -->|"pool top-K docs'\ndense embeddings"| D1
+    D1 --> D2
+    D2 -->|"pool top-K docs'\nbehavioral vectors"| B1
+    B1 --> B2
+    B2 --> R["Result: a product with no\ntextual overlap with the query,\nsurfaced because users who\nengaged with the dense-space\nmatches also engaged with it"]
+```
+
+Each arrow into a new subgraph is one hop — pool, then re-query — and the chain only needs to stop when the last space queried is the one you actually want results from; nothing requires visiting all three, and nothing requires stopping at three.
 
 A middle path between pure sparse and pure dense retrieval is **learned sparse retrieval** (the SPLADE family is the usual reference point), which uses a language model to expand a document into a weighted bag of vocabulary terms — including terms that don't literally appear in the text but are strongly implied by it — and then searches that expanded representation with the same inverted-index machinery BM25 uses. It captures some of the "meaning beyond exact words" benefit of dense embeddings while staying inside an infrastructure stack that's cheap, mature, and easy to filter and update.
 
